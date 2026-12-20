@@ -12,7 +12,7 @@ pub fn pulse_frames(rate: u32) -> usize {
 pub const CEILING: i32 = -35; // exclusive
 pub const FLOOR: i32 = -120;
 pub const EAR: [&str; 2] = ["left", "right"];
-const ORDER: [u32; 8] = [1000, 2000, 3000, 4000, 6000, 8000, 500, 250];
+const LEGACY_ORDER: [u32; 8] = [1000, 2000, 3000, 4000, 6000, 8000, 500, 250];
 const EXTRA: [(u32, u32, u32); 3] = [(1000, 1500, 2000), (500, 750, 1000), (250, 375, 500)];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,16 +23,43 @@ pub struct Task {
 }
 
 impl Session {
+    fn order(&self, ear: usize) -> [u32; 8] {
+        let levels = &self.ears[ear];
+        // Decide only from earlier rounds so the completed prefix stays stable.
+        // On a gentle slope, bracket the intermediate point before measuring it.
+        let pair = |a, b, mid, end| {
+            if matches!((levels.get(&a), levels.get(&b)), (Some(x), Some(y)) if x.abs_diff(*y) <= 5)
+            {
+                [end, mid]
+            } else {
+                [mid, end]
+            }
+        };
+        let [a, b] = pair(1000, 2000, 3000, 4000);
+        let [c, d] = pair(2000, 4000, 6000, 8000);
+        [1000, 2000, a, 500, b, c, 250, d]
+    }
     pub fn plan(&self) -> Vec<Task> {
-        let mut plan = Vec::new();
+        let mut plan = Vec::with_capacity(24);
         let ears = [self.first, 1 - self.first];
-        for ear in ears {
-            for hz in ORDER {
-                plan.push(Task {
-                    ear,
-                    hz,
-                    retest: false,
-                });
+        let mut add = |ear, hz| {
+            plan.push(Task {
+                ear,
+                hz,
+                retest: false,
+            })
+        };
+        if self.legacy_order {
+            for ear in ears {
+                for hz in LEGACY_ORDER {
+                    add(ear, hz);
+                }
+            }
+        } else {
+            let [first, other] = ears.map(|ear| self.order(ear));
+            for (a, b) in first.into_iter().zip(other) {
+                add(ears[0], a);
+                add(ears[1], b);
             }
         }
         // Measure both ears at the union of triggered interoctaves.
@@ -43,11 +70,7 @@ impl Session {
                 .any(|m| matches!((m.get(&lo),m.get(&hi)),(Some(a),Some(b)) if a.abs_diff(*b)>=20))
             {
                 for ear in ears {
-                    plan.push(Task {
-                        ear,
-                        hz,
-                        retest: false,
-                    });
+                    add(ear, hz);
                 }
             }
         }
@@ -60,14 +83,37 @@ impl Session {
         }
         plan
     }
+    pub(super) fn catch_before(&self, plan: &[Task], done: usize) -> Option<usize> {
+        if self.legacy_order {
+            return (done % 4 == 2).then_some(3);
+        }
+        // One silent trial per complete group of four thresholds. Derive both
+        // positions from earlier readings so pausing cannot redraw the catch.
+        let base = done / 4 * 4;
+        if done == 0 || base + 4 > plan.len() {
+            return None;
+        }
+        let steps = |i: usize| self.level(plan[i]).map(|db| ((db - FLOOR) / 5) as usize);
+        let group = base / 4;
+        let slot = if base == 0 {
+            1 + steps(0)? % 3
+        } else {
+            (steps(base - 1)? + group) % 4
+        };
+        (done - base == slot).then_some(2 + (steps(done - 1)? + group) % 4)
+    }
+    pub(super) fn level(&self, t: Task) -> Option<i32> {
+        if t.retest {
+            self.repeat[t.ear]
+        } else {
+            self.ears[t.ear].get(&t.hz).copied()
+        }
+    }
+    fn done(&self) -> usize {
+        self.ears.iter().map(|m| m.len()).sum::<usize>() + self.repeat.iter().flatten().count()
+    }
     pub fn next(&self) -> Option<Task> {
-        self.plan().into_iter().find(|t| {
-            if t.retest {
-                self.repeat[t.ear].is_none()
-            } else {
-                !self.ears[t.ear].contains_key(&t.hz)
-            }
-        })
+        self.plan().get(self.done()).copied()
     }
     pub fn record(&mut self, t: Task, db: i32) {
         if t.retest {
@@ -176,10 +222,13 @@ impl Test<'_> {
         s: &mut Session,
         save: &mut impl FnMut(&Session) -> Result<()>,
     ) -> Result<()> {
-        while let Some(t) = s.next() {
-            let total = s.plan().len();
-            let done =
-                s.ears.iter().map(|m| m.len()).sum::<usize>() + s.repeat.iter().flatten().count();
+        loop {
+            let plan = s.plan();
+            let total = plan.len();
+            let done = s.done();
+            let Some(&t) = plan.get(done) else {
+                return Ok(());
+            };
             let track = |practice| Update::Track {
                 task: t,
                 done,
@@ -196,10 +245,11 @@ impl Test<'_> {
                 start = if db == PRACTICE { START } else { db - 10 };
             }
             self.keys.show(track(false))?;
+            let catch = s.catch_before(&plan, done);
             let mut count = 0;
             let db = threshold(start, |level| {
                 count += 1;
-                if count == 3 && done % 4 == 2 {
+                if catch == Some(count) {
                     let heard = self.present(t, level, true)?;
                     s.catches += 1;
                     s.false_alarms += u32::from(heard);
@@ -209,7 +259,6 @@ impl Test<'_> {
             s.record(t, db);
             save(s)?;
         }
-        Ok(())
     }
 }
 

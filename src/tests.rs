@@ -72,7 +72,7 @@ fn simulate(mut s: Session) -> Session {
     })
     .unwrap();
     assert_eq!(player.calls, volume.calls);
-    assert_eq!(player.calls, 135);
+    assert_eq!(player.calls, if s.legacy_order { 135 } else { 134 });
     assert!(volume.paused);
     println!(
         "{} presentations including practice and catches",
@@ -330,6 +330,58 @@ fn invalid_state() {
     v["name"] = json!("../outside");
     v["results"] = json!([]);
     assert!(Session::decode(&v).is_none());
+    let mut v = session().value();
+    v["version"] = json!(3);
+    assert!(Session::decode(&v).is_none());
+}
+
+#[test]
+fn legacy_sessions_keep_the_original_order_and_match_simulated_thresholds() {
+    let mut v = session().value();
+    v["version"] = json!(1);
+    let old = Session::decode(&v).unwrap();
+    assert_eq!(old.plan()[1].hz, 2000);
+    let old = simulate(old);
+    let new = simulate(session());
+    assert_eq!(old.ears, new.ears);
+    assert_eq!(old.repeat, new.repeat);
+    assert_eq!(old.catches, new.catches);
+}
+
+#[test]
+fn answers_control_each_ears_route_and_catches_across_resume() {
+    let mut s = session();
+    s.first = 1;
+    let mut catches = Vec::new();
+    for done in 0..18 {
+        let t = s.next().unwrap();
+        assert_eq!(t.ear, 1 - done % 2);
+        let expected = [
+            [1000, 2000, 3000, 500, 4000, 8000, 250, 6000, 1000],
+            [1000, 2000, 4000, 500, 3000, 6000, 250, 8000, 1000],
+        ];
+        assert_eq!(t.hz, expected[t.ear][done / 2]);
+        let catch = s.catch_before(&s.plan(), done);
+        s = Session::decode(&s.value()).unwrap();
+        assert_eq!(s.next(), Some(t));
+        assert_eq!(s.catch_before(&s.plan(), done), catch);
+        if let Some(trial) = catch {
+            assert!((2..=5).contains(&trial));
+            assert_eq!(done / 4, catches.len());
+            catches.push((done % 4, trial));
+        }
+        let level = match (t.ear, t.hz) {
+            (0, 2000) => -60,
+            (1, 4000) => -55,
+            (0, 4000) | (1, 2000) => -65,
+            _ => -70,
+        };
+        s.record(t, level);
+    }
+    assert!(s.next().is_none());
+    assert_eq!(catches.len(), 4);
+    assert!(catches.iter().any(|c| c.0 != catches[0].0));
+    assert!(catches.iter().any(|c| c.1 != catches[0].1));
 }
 
 #[test]

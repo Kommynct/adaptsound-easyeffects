@@ -158,6 +158,7 @@ struct Session {
     cap: f64,
     kind: String,
     first: usize,
+    legacy_order: bool,
     ears: [BTreeMap<u32, i32>; 2],
     repeat: [Option<i32>; 2],
     catches: u32,
@@ -208,23 +209,15 @@ impl Session {
     fn value(&self) -> Value {
         let mut results = Vec::new();
         for t in self.plan() {
-            let db = if t.retest {
-                self.repeat[t.ear]
-            } else {
-                self.ears[t.ear].get(&t.hz).copied()
-            };
-            if let Some(v) = db {
+            if let Some(v) = self.level(t) {
                 results.push(json!([t.ear, t.hz, t.retest, v]));
             }
         }
-        json!({"version":1,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
+        json!({"version":if self.legacy_order{1}else{2},"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
             "cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
             "catches":self.catches,"false-alarms":self.false_alarms})
     }
     fn decode(v: &Value) -> Option<Self> {
-        if v["version"] != 1 {
-            return None;
-        }
         let mut s = Self::new(
             v["name"].as_str()?.into(),
             v["mode"].as_str()?,
@@ -233,6 +226,11 @@ impl Session {
             v["first"].as_str()?,
         )
         .ok()?;
+        s.legacy_order = match v["version"].as_u64()? {
+            1 => true,
+            2 => false,
+            _ => return None,
+        };
         for row in v["results"].as_array()? {
             let t = s.next()?;
             let db = i32::try_from(row[3].as_i64()?).ok()?;
