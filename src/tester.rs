@@ -87,13 +87,15 @@ pub struct Trial {
     pub db: i32,
     pub silent: bool,
     pub gap_ms: u64,
+    pub replay: bool,
 }
 
 pub trait Player {
-    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<bool>;
+    // None means replay the identical stimulus, never a negative answer.
+    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>>;
 }
 pub trait Keys {
-    fn poll(&mut self) -> Result<bool>;
+    fn poll(&mut self) -> Result<Option<bool>>;
 }
 pub trait Volume {
     fn full(&mut self) -> Result<()>;
@@ -112,20 +114,25 @@ impl Test<'_> {
         if !(FLOOR..CEILING).contains(&db) {
             return Err(Error::Limit);
         }
-        let mut byte = [0];
-        self.random
-            .read_exact(&mut byte)
-            .map_err(|_| Error::Audio("random gap unavailable"))?;
-        self.volume.full()?;
-        self.player.play(
-            Trial {
+        let mut replay = false;
+        loop {
+            let mut byte = [0];
+            self.random
+                .read_exact(&mut byte)
+                .map_err(|_| Error::Audio("random gap unavailable"))?;
+            self.volume.full()?;
+            let t = Trial {
                 task,
                 db,
                 silent,
+                replay,
                 gap_ms: 350 + u64::from(byte[0]) * 3,
-            },
-            self.keys,
-        )
+            };
+            if let Some(heard) = self.player.play(t, self.keys)? {
+                return Ok(heard);
+            }
+            replay = true;
+        }
     }
     pub fn run(
         &mut self,
@@ -148,7 +155,7 @@ impl Test<'_> {
             let ear = EAR[t.ear];
             let mut start = s.start(t);
             if s.ears[t.ear].is_empty() {
-                println!("Practice • {ear} • 1000 Hz baseline • tap Space when heard");
+                println!("Practice • {ear} • 1000 Hz baseline");
                 let mut db = START;
                 while !self.present(t, db, false)? {
                     db += 5;

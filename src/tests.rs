@@ -8,11 +8,11 @@ struct Mock {
     paused: bool,
 }
 impl Keys for Mock {
-    fn poll(&mut self) -> Result<bool> {
+    fn poll(&mut self) -> Result<Option<bool>> {
         if self.paused {
             Err(Error::Pause)
         } else {
-            Ok(false)
+            Ok(None)
         }
     }
 }
@@ -41,11 +41,11 @@ fn listener(t: Task) -> i32 {
     })[t.ear]
 }
 impl Player for Mock {
-    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<bool> {
+    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>> {
         keys.poll()?;
         self.calls += 1;
         assert!(t.db < CEILING && (350..=1115).contains(&t.gap_ms));
-        Ok(!t.silent && t.db >= listener(t.task))
+        Ok(Some(!t.silent && t.db >= listener(t.task)))
     }
 }
 fn session() -> Session {
@@ -150,6 +150,7 @@ fn channels_and_envelope() {
             db: -40,
             silent: false,
             gap_ms: 400,
+            replay: false,
         };
         synth(&mut data, 48000, t).unwrap();
         let sample = |frame: usize, channel: usize| {
@@ -374,4 +375,42 @@ fn atomic_state_replacement_is_private() {
     );
     fs::remove_file(target).unwrap();
     fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn unanswered_trials_replay_without_advancing_the_staircase() {
+    #[derive(Default)]
+    struct Repeat {
+        previous: Option<Trial>,
+        answered: usize,
+    }
+    impl Player for Repeat {
+        fn play(&mut self, t: Trial, _: &mut dyn Keys) -> Result<Option<bool>> {
+            if let Some(previous) = self.previous.take() {
+                assert!(t.replay);
+                assert_eq!(t.task, previous.task);
+                assert_eq!(t.db, previous.db);
+                assert_eq!(t.silent, previous.silent);
+                self.answered += 1;
+                Ok(Some(!t.silent && t.db >= listener(t.task)))
+            } else {
+                assert!(!t.replay);
+                self.previous = Some(t);
+                Ok(None)
+            }
+        }
+    }
+    let mut player = Repeat::default();
+    let mut volume = Mock::default();
+    let mut s = session();
+    Test {
+        player: &mut player,
+        keys: &mut Mock::default(),
+        volume: &mut volume,
+        random: File::open("/dev/zero").unwrap(),
+    }
+    .run(&mut s, |_| Ok(()))
+    .unwrap();
+    assert_eq!(volume.calls, player.answered * 2);
+    assert_eq!(s.value(), simulate().value());
 }

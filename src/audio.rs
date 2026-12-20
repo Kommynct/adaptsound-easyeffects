@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::Duration,
 };
@@ -146,21 +147,30 @@ impl Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let _ = writeln!(std::io::stdout());
         let _ = stty(&[self.saved.trim()]);
     }
 }
 impl Keys for Terminal {
-    fn poll(&mut self) -> Result<bool> {
+    fn poll(&mut self) -> Result<Option<bool>> {
         let mut buf = [0; 64];
         let n = self
             .tty
             .read(&mut buf)
             .map_err(|_| Error::Audio("keyboard read failed"))?;
-        if buf[..n].iter().any(|b| matches!(b, b'p' | b'q' | 3 | 27)) {
-            return Err(Error::Pause);
-        }
-        Ok(buf[..n].contains(&b' '))
+        answer(&buf[..n])
     }
+}
+
+fn answer(bytes: &[u8]) -> Result<Option<bool>> {
+    if bytes.iter().any(|b| matches!(b, b'p' | b'q' | 3 | 27)) {
+        return Err(Error::Pause);
+    }
+    Ok(bytes.iter().find_map(|b| match b {
+        b' ' => Some(true),
+        b'n' | b'N' => Some(false),
+        _ => None,
+    }))
 }
 
 struct Stream(Child);
@@ -176,10 +186,10 @@ pub struct Pipe<'a> {
     rate: u32,
     sink: String,
     pcm: Vec<u8>,
-    effects: &'a dyn Effects,
+    effects: &'a (dyn Effects + Sync),
 }
 impl<'a> Pipe<'a> {
-    pub fn new(sink: &Sink, effects: &'a dyn Effects) -> Self {
+    pub fn new(sink: &Sink, effects: &'a (dyn Effects + Sync)) -> Self {
         Self {
             rate: sink.rate,
             sink: sink.name.clone(),
@@ -188,7 +198,7 @@ impl<'a> Pipe<'a> {
         }
     }
     // Prime with silence and check both links before sending nonzero samples.
-    fn prime(&self, gap_ms: u64) -> Result<Stream> {
+    fn prime(&self, gap_ms: u64, stop: &AtomicBool) -> Result<Stream> {
         let name = format!("adaptsound_{}", std::process::id());
         let mut stream = Stream(
             Command::new("timeout")
@@ -223,6 +233,9 @@ impl<'a> Pipe<'a> {
         let mut remaining = self.rate as usize * gap_ms as usize / 1000 * 8;
         let silence = [0; 8192];
         while remaining > 0 {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(stream);
+            }
             let n = remaining.min(silence.len());
             stream.send(&silence[..n])?;
             remaining -= n;
@@ -251,7 +264,7 @@ impl<'a> Pipe<'a> {
         Ok(stream)
     }
     pub fn check(&self) -> Result<()> {
-        self.prime(650)?;
+        self.prime(650, &AtomicBool::new(false))?;
         println!("Silent stereo route verified, no volume changes");
         Ok(())
     }
@@ -266,25 +279,106 @@ impl Stream {
             .map_err(|_| Error::Audio("pw-cat pipe closed"))
     }
 }
+
+// Keep terminal input independent of pipe backpressure, process startup,
+// route checks on a replay, and pw-cat draining its last samples.
 impl Player for Pipe<'_> {
-    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<bool> {
-        tester::synth(&mut self.pcm, self.rate, t)?;
-        keys.poll()?;
-        let mut stream = self.prime(t.gap_ms)?;
-        keys.poll()?; // ignore Space during gap
-        let mut heard = false;
-        for block in self.pcm.chunks(4096) {
-            stream.send(block)?;
-            heard |= keys.poll()?;
+    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>> {
+        let stop = AtomicBool::new(false);
+        let initial = if t.replay {
+            None
+        } else {
+            tester::synth(&mut self.pcm, self.rate, t)?;
+            let stream = self.prime(t.gap_ms, &stop)?;
+            // Drop buffered duplicates from the previous answer only before a
+            // new question opens. Replays keep the same question open.
+            keys.poll()?;
+            prompt("Listen")?;
+            Some(stream)
+        };
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut stream = match initial {
+                    Some(s) => s,
+                    None => self.prime(t.gap_ms, &stop)?,
+                };
+                // A short fade on early response avoids truncating a sine peak.
+                let frames = (self.rate as usize / 200).max(2);
+                for (index, chunk) in self.pcm.chunks_mut(frames * 8).enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        if index != 0 {
+                            fade(chunk);
+                            stream.send(chunk)?;
+                        }
+                        break;
+                    }
+                    stream.send(chunk)?;
+                }
+                drop(stream.0.stdin.take());
+                if !stream.0.wait().is_ok_and(|s| s.success()) {
+                    return Err(Error::Audio("pw-cat playback failed"));
+                }
+                Ok(())
+            });
+            let response = loop {
+                match keys.poll() {
+                    Ok(None) if !worker.is_finished() => thread::sleep(Duration::from_millis(3)),
+                    other => break other,
+                }
+            };
+            stop.store(true, Ordering::Relaxed);
+            let response = response?;
+            if let Some(heard) = response {
+                println!("\r{:<54}", if heard { "Heard" } else { "Not heard" });
+            } else if !t.replay {
+                prompt("Repeating")?;
+            }
+            worker.join().map_err(|_| Error::Internal)??;
+            Ok(response)
+        })
+    }
+}
+
+fn prompt(status: &str) -> Result<()> {
+    print!("\r{status}  [Space] Heard  [N] Not heard  [P] Pause");
+    std::io::stdout()
+        .flush()
+        .map_err(|_| Error::Audio("terminal unavailable"))
+}
+
+fn fade(buf: &mut [u8]) {
+    let frames = buf.as_chunks_mut::<8>().0;
+    let last = frames.len().saturating_sub(1);
+    for (i, frame) in frames.iter_mut().enumerate() {
+        let gain = (last - i) as f32 / last.max(1) as f32;
+        for sample in frame.as_chunks_mut::<4>().0 {
+            *sample = (f32::from_ne_bytes(*sample) * gain).to_ne_bytes();
         }
-        drop(stream.0.stdin.take());
-        if !stream.0.wait().is_ok_and(|s| s.success()) {
-            return Err(Error::Audio("pw-cat playback failed"));
-        }
-        for _ in 0..55 {
-            thread::sleep(Duration::from_millis(10));
-            heard |= keys.poll()?;
-        }
-        Ok(heard)
+    }
+}
+
+#[test]
+fn only_explicit_answers_count_and_pause_wins() {
+    assert_eq!(answer(b"").unwrap(), None);
+    assert_eq!(answer(b"\nx").unwrap(), None);
+    assert_eq!(answer(b"  n").unwrap(), Some(true));
+    assert_eq!(answer(b"n ").unwrap(), Some(false));
+    assert_eq!(answer(b"N").unwrap(), Some(false));
+    assert!(matches!(answer(b" p"), Err(Error::Pause)));
+}
+
+#[test]
+fn early_answer_fades_without_crossfeed() {
+    let mut data = [0u8; 8 * 5];
+    for frame in data.as_chunks_mut::<8>().0 {
+        frame[4..].copy_from_slice(&0.01f32.to_ne_bytes());
+    }
+    fade(&mut data);
+    for (i, frame) in data.as_chunks::<8>().0.iter().enumerate() {
+        assert_eq!(frame[..4], [0; 4]);
+        assert_eq!(
+            f32::from_ne_bytes(frame[4..].try_into().unwrap()),
+            0.01 * (4 - i) as f32 / 4.
+        );
     }
 }

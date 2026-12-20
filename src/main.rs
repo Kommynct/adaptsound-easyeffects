@@ -29,7 +29,8 @@ check           verify the route with digital silence and unchanged volume
 --strict-headroom   apply the impulse L1 bound instead of the sine peak
 --no-limiter    omit the post-EQ limiter
 --debug         show command diagnostics
-Space = heard, no key = missed, p / q / Esc / Ctrl-C = save and pause.
+Space = heard, N = not heard, no key = repeat at the same level.
+p / q / Esc / Ctrl-C = save and pause.
 Exit codes
 0 success   2 usage/input   3 missing EasyEffects   4 schema unknown
 5 audio/terminal   6 level limit   7 inconsistent responses   8 state
@@ -368,7 +369,7 @@ fn run() -> Result<()> {
     if testing && s.next().is_some() {
         // UNVERIFIED on physical hardware. This is a pacing estimate, not a timeout.
         println!("Estimate 5–9 minutes for a full test. Pause with p, q, Esc or Ctrl-C.");
-        println!("Relative only. Tap Space once whenever you hear a pulse pair. Otherwise wait.");
+        println!("Tap Space for heard or N for not heard. Wait to repeat at the same level.");
         println!(
             "WARNING • 100% device volume before each tone. Stop other audio and notifications.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
         );
