@@ -12,6 +12,9 @@ const LIMITER: &str = "limiter#0";
 
 pub trait Effects {
     fn call(&self, args: &[&str]) -> Option<String>;
+    fn active(&self) -> bool {
+        self.call(&["-b", "3"]).is_some_and(|v| v.trim() == "2")
+    }
 }
 pub struct Install {
     pub flatpak: bool,
@@ -19,7 +22,32 @@ pub struct Install {
     pub help: String,
     pub limiter: bool,
 }
+// Same read-only request as 8.3.3 LocalClient::getGlobalBypass. Avoid
+// starting a Qt process on every presentation. Flatpak has its own socket.
+fn native_active() -> std::io::Result<bool> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or(std::io::ErrorKind::NotFound)?;
+    let mut server = UnixStream::connect(PathBuf::from(runtime).join("EasyEffectsServer"))?;
+    server.set_read_timeout(Some(Duration::from_millis(500)))?;
+    server.write_all(b"get_global_bypass\n")?;
+    let mut state = [0];
+    server.read_exact(&mut state)?;
+    Ok(state[0] == b'2')
+}
 impl Effects for Install {
+    fn active(&self) -> bool {
+        if !self.flatpak
+            && let Ok(active) = native_active()
+        {
+            return active;
+        }
+        self.call(&["-b", "3"]).is_some_and(|v| v.trim() == "2")
+    }
+
     fn call(&self, args: &[&str]) -> Option<String> {
         let mut cmd = if self.flatpak {
             Command::new("flatpak")

@@ -44,7 +44,7 @@ impl Player for Mock {
     fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>> {
         keys.poll()?;
         self.calls += 1;
-        assert!(t.db < CEILING && (350..=1115).contains(&t.gap_ms));
+        assert!(t.db < CEILING && (125..=175).contains(&t.gap_ms));
         Ok(Some(!t.silent && t.db >= listener(t.task)))
     }
 }
@@ -149,7 +149,7 @@ fn channels_and_envelope() {
             },
             db: -40,
             silent: false,
-            gap_ms: 400,
+            gap_ms: 150,
             replay: false,
         };
         synth(&mut data, 48000, t).unwrap();
@@ -160,11 +160,13 @@ fn channels_and_envelope() {
         for i in 0..48000 {
             assert_eq!(sample(i, 1 - ear), 0.);
             assert!(sample(i, ear).abs() <= 0.01);
-            if i % 24000 >= 21600 {
+            if i >= 24000 {
                 assert_eq!(sample(i, ear), 0.);
             }
         }
         assert!((sample(1212, ear) - 0.01).abs() < 1e-6);
+        assert!((sample(22212, ear).abs() - 0.01).abs() < 1e-6);
+        assert_eq!(sample(23999, ear), 0.);
         assert!(sample(12, ear).abs() < 0.00001);
         t.silent = true;
         synth(&mut data, 48000, t).unwrap();
@@ -387,7 +389,7 @@ fn unanswered_trials_replay_without_advancing_the_staircase() {
     impl Player for Repeat {
         fn play(&mut self, t: Trial, _: &mut dyn Keys) -> Result<Option<bool>> {
             if let Some(previous) = self.previous.take() {
-                assert!(t.replay);
+                assert!(t.replay && (275..=325).contains(&t.gap_ms));
                 assert_eq!(t.task, previous.task);
                 assert_eq!(t.db, previous.db);
                 assert_eq!(t.silent, previous.silent);
@@ -413,4 +415,34 @@ fn unanswered_trials_replay_without_advancing_the_staircase() {
     .unwrap();
     assert_eq!(volume.calls, player.answered * 2);
     assert_eq!(s.value(), simulate().value());
+}
+
+#[test]
+fn clearer_practice_does_not_replace_threshold_search() {
+    struct Practice(Vec<i32>, i32);
+    impl Player for Practice {
+        fn play(&mut self, t: Trial, _: &mut dyn Keys) -> Result<Option<bool>> {
+            self.0.push(t.db);
+            assert_eq!(t.task.hz, 1000);
+            assert!(!t.silent && !t.replay);
+            Ok(Some(t.db >= self.1))
+        }
+    }
+    for (level, expected) in [
+        (-85, vec![-75, -90, -85]),
+        (-70, vec![-75, -70, -80, -75, -70]),
+    ] {
+        let mut p = Practice(vec![], level);
+        let mut s = session();
+        let result = Test {
+            player: &mut p,
+            keys: &mut Mock::default(),
+            volume: &mut Mock::default(),
+            random: File::open("/dev/zero").unwrap(),
+        }
+        .run(&mut s, |_| Err(Error::Pause));
+        assert!(matches!(result, Err(Error::Pause)));
+        assert!(p.0.starts_with(&expected));
+        assert_eq!(s.ears[0][&1000], level);
+    }
 }

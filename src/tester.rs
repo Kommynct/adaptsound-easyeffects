@@ -3,6 +3,12 @@ use std::{fs::File, io::Read};
 
 // Design limits in digital peak dBFS. UNVERIFIED: acoustic output at the ear.
 pub const START: i32 = -90;
+// Practice aims for recognition, then measurement drops to a quieter level.
+pub const PRACTICE: i32 = -75;
+pub fn pulse_frames(rate: u32) -> usize {
+    rate as usize / 2
+}
+
 pub const CEILING: i32 = -35; // exclusive
 pub const FLOOR: i32 = -120;
 pub const EAR: [&str; 2] = ["left", "right"];
@@ -126,7 +132,7 @@ impl Test<'_> {
                 db,
                 silent,
                 replay,
-                gap_ms: 350 + u64::from(byte[0]) * 3,
+                gap_ms: if replay { 275 } else { 125 } + u64::from(byte[0]) * 51 / 256,
             };
             if let Some(heard) = self.player.play(t, self.keys)? {
                 return Ok(heard);
@@ -155,13 +161,13 @@ impl Test<'_> {
             let ear = EAR[t.ear];
             let mut start = s.start(t);
             if s.ears[t.ear].is_empty() {
-                println!("Practice • {ear} • 1000 Hz baseline");
-                let mut db = START;
+                println!("Practice • {ear} • 1000 Hz baseline • Space when clear, N to raise");
+                let mut db = PRACTICE;
                 while !self.present(t, db, false)? {
                     db += 5;
                 }
-                start = db - 10;
-                println!("Practice complete");
+                start = if db == PRACTICE { START } else { db - 10 };
+                println!("Practice complete • now count even faint tones");
             }
             println!(
                 "{} / {total} • {ear} • {} Hz {}{} • ~{} min left",
@@ -169,7 +175,7 @@ impl Test<'_> {
                 t.hz,
                 class(t.hz),
                 if t.retest { " retest" } else { "" },
-                ((total - done) * 20).div_ceil(60)
+                ((total - done) * 8).div_ceil(60)
             );
             let mut count = 0;
             let db = threshold(start, |level| {
@@ -211,7 +217,7 @@ pub fn threshold(mut db: i32, mut trial: impl FnMut(i32) -> Result<bool>) -> Res
     Err(Error::Inconsistent)
 }
 
-// Two pulses in one second. No allocation per frame. Native-endian f32.
+// One 500 ms pulse per presentation. No allocation per frame. Native-endian f32.
 pub fn synth(buf: &mut [u8], rate: u32, t: Trial) -> Result<()> {
     if !(FLOOR..CEILING).contains(&t.db) || t.task.hz * 2 >= rate {
         return Err(Error::Limit);
@@ -222,14 +228,10 @@ pub fn synth(buf: &mut [u8], rate: u32, t: Trial) -> Result<()> {
     }
     let amplitude = 10f64.powf(t.db as f64 / 20.);
     let step = std::f64::consts::TAU * t.task.hz as f64 / rate as f64;
-    let n = rate as usize;
-    let ramp = n / 50;
-    for (i, frame) in buf.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-        let j = i % (n / 2);
-        if j >= n * 9 / 20 {
-            continue;
-        }
-        let dist = j.min(n * 9 / 20 - 1 - j);
+    let n = pulse_frames(rate);
+    let ramp = rate as usize / 50;
+    for (j, frame) in buf.as_chunks_mut::<8>().0.iter_mut().take(n).enumerate() {
+        let dist = j.min(n - 1 - j);
         let env = if dist >= ramp {
             1.
         } else {

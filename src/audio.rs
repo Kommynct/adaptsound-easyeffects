@@ -8,9 +8,13 @@ use std::{
     fs::File,
     io::{Read, Write},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, TryRecvError},
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
@@ -173,174 +177,224 @@ fn answer(bytes: &[u8]) -> Result<Option<bool>> {
     }))
 }
 
-struct Stream(Child);
-impl Drop for Stream {
-    fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
+const STALLED: Error = Error::Audio("pw-cat stopped or stalled");
+const POLL: Duration = Duration::from_millis(3);
+
+// Keep the stream connected across volume and routing checks. Write silence
+// between pulses. Pace small blocks so a large stdin pipe cannot buffer
+// hundreds of milliseconds of audio ahead of a response.
+fn feed(
+    mut stdin: std::process::ChildStdin,
+    rate: u32,
+    requests: mpsc::Receiver<Trial>,
+    done: mpsc::SyncSender<()>,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    let frames = rate as usize / 200;
+    let silence = vec![0; frames * 8];
+    let mut pcm = vec![0; tester::pulse_frames(rate) * 8];
+    let mut next = Instant::now();
+    let mut send = |block: &[u8]| -> Result<()> {
+        let now = Instant::now();
+        if next > now {
+            thread::sleep(next - now)
+        }
+        if now.saturating_duration_since(next) > Duration::from_millis(30) {
+            next = now;
+        }
+        stdin.write_all(block).map_err(|_| STALLED)?;
+        next += Duration::from_secs_f64((block.len() / 8) as f64 / rate as f64);
+        Ok(())
+    };
+    loop {
+        match requests.try_recv() {
+            Err(TryRecvError::Disconnected) => return Ok(()),
+            Err(TryRecvError::Empty) => send(&silence)?,
+            Ok(t) => {
+                if !t.replay {
+                    tester::synth(&mut pcm, rate, t)?;
+                }
+                for (index, block) in pcm.chunks_mut(frames * 8).enumerate() {
+                    if stop.load(Ordering::Acquire) {
+                        if index != 0 {
+                            fade(block);
+                            send(block)?;
+                        }
+                        break;
+                    }
+                    send(block)?;
+                }
+                done.send(()).map_err(|_| STALLED)?;
+            }
+        }
     }
 }
+
 // UNVERIFIED on physical hardware with audible stimuli. Tested through a
 // private null sink. External termination can prevent terminal/volume restoration.
 pub struct Pipe<'a> {
-    rate: u32,
-    sink: String,
-    pcm: Vec<u8>,
-    effects: &'a (dyn Effects + Sync),
+    child: Child,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+    requests: mpsc::SyncSender<Trial>,
+    done: mpsc::Receiver<()>,
+    stop: Arc<AtomicBool>,
+    links: [String; 4],
+    effects: &'a dyn Effects,
+    finished: Instant,
+}
+
+impl Drop for Pipe<'_> {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 impl<'a> Pipe<'a> {
-    pub fn new(sink: &Sink, effects: &'a (dyn Effects + Sync)) -> Self {
-        Self {
-            rate: sink.rate,
-            sink: sink.name.clone(),
-            pcm: vec![0; sink.rate as usize * 8],
-            effects,
-        }
-    }
-    // Prime with silence and check both links before sending nonzero samples.
-    fn prime(&self, gap_ms: u64, stop: &AtomicBool) -> Result<Stream> {
+    pub fn new(sink: &Sink, effects: &'a dyn Effects) -> Result<Self> {
         let name = format!("adaptsound_{}", std::process::id());
-        let mut stream = Stream(
-            Command::new("timeout")
-                .args([
-                    "--kill-after=1",
-                    "6",
-                    "pw-cat",
-                    "--playback",
-                    "--raw",
-                    "--format",
-                    "f32",
-                    "--channels",
-                    "2",
-                    "--channel-map",
-                    "FL,FR",
-                    "--rate",
-                    &self.rate.to_string(),
-                    "--latency",
-                    "40ms",
-                    "--properties",
-                    &format!("{{ node.name = \"{name}\" }}"),
-                    "--target",
-                    "easyeffects_sink",
-                    "-",
-                ])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|_| Error::Audio("cannot start pw-cat"))?,
-        );
-        let mut remaining = self.rate as usize * gap_ms as usize / 1000 * 8;
-        let silence = [0; 8192];
-        while remaining > 0 {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(stream);
-            }
-            let n = remaining.min(silence.len());
-            stream.send(&silence[..n])?;
-            remaining -= n;
-        }
+        let rate = sink.rate;
+        let mut child = Command::new("pw-cat")
+            .args([
+                "--playback",
+                "--raw",
+                "--format",
+                "f32",
+                "--channels",
+                "2",
+                "--channel-map",
+                "FL,FR",
+                "--rate",
+                &rate.to_string(),
+                "--latency",
+                "10ms",
+                "--properties",
+                &format!("{{ node.name = \"{name}\" }}"),
+                "--target",
+                "easyeffects_sink",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Error::Audio("cannot start pw-cat"))?;
+        let stdin = child.stdin.take().ok_or(STALLED)?;
+        let (requests, rx) = mpsc::sync_channel(1);
+        let (tx, done) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancel = stop.clone();
+        let worker = thread::spawn(move || feed(stdin, rate, rx, tx, cancel));
+        let links = std::array::from_fn(|i| {
+            let ch = ["FL", "FR"][i % 2];
+            let (src, dst) = if i < 2 {
+                (name.as_str(), "easyeffects_sink")
+            } else {
+                ("ee_soe_output_level", sink.name.as_str())
+            };
+            format!("{src}:output_{ch}\n  |-> {dst}:playback_{ch}")
+        });
+        Ok(Self {
+            child,
+            worker: Some(worker),
+            requests,
+            done,
+            stop,
+            links,
+            effects,
+            finished: Instant::now(),
+        })
+    }
+    fn linked(&self) -> Result<bool> {
         let links = command(Command::new("pw-link").arg("-l"))
             .ok_or(Error::Audio("cannot inspect links"))?;
-        for ch in ["FL", "FR"] {
-            for (src, dst) in [
-                (&name[..], "easyeffects_sink"),
-                ("ee_soe_output_level", &self.sink[..]),
-            ] {
-                if !links.contains(&format!("{src}:output_{ch}\n  |-> {dst}:playback_{ch}")) {
-                    return Err(Error::Audio(
-                        "cannot confirm stereo route through EasyEffects to default sink",
-                    ));
-                }
-            }
-        }
-        if self
-            .effects
-            .call(&["-b", "3"])
-            .is_none_or(|v| v.trim() != "2")
-        {
+        Ok(self.links.iter().all(|s| links.contains(s)))
+    }
+    fn check_bypass(&self) -> Result<()> {
+        if !self.effects.active() {
             return Err(Error::Audio("EasyEffects bypass active or unknown"));
         }
-        Ok(stream)
+        Ok(())
     }
     pub fn check(&self) -> Result<()> {
-        self.prime(650, &AtomicBool::new(false))?;
+        let start = Instant::now();
+        while !self.linked()? {
+            if start.elapsed() > Duration::from_secs(2) {
+                return Err(Error::Audio(
+                    "cannot confirm stereo route through EasyEffects to default sink",
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.check_bypass()?;
         println!("Silent stereo route verified, no volume changes");
         Ok(())
     }
 }
-impl Stream {
-    fn send(&mut self, data: &[u8]) -> Result<()> {
-        self.0
-            .stdin
-            .as_mut()
-            .unwrap()
-            .write_all(data)
-            .map_err(|_| Error::Audio("pw-cat pipe closed"))
-    }
-}
-
-// Keep terminal input independent of pipe backpressure, process startup,
-// route checks on a replay, and pw-cat draining its last samples.
 impl Player for Pipe<'_> {
     fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>> {
-        let stop = AtomicBool::new(false);
-        let initial = if t.replay {
-            None
-        } else {
-            tester::synth(&mut self.pcm, self.rate, t)?;
-            let stream = self.prime(t.gap_ms, &stop)?;
-            // Drop buffered duplicates from the previous answer only before a
-            // new question opens. Replays keep the same question open.
-            keys.poll()?;
-            prompt("Listen")?;
-            Some(stream)
-        };
-        thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let mut stream = match initial {
-                    Some(s) => s,
-                    None => self.prime(t.gap_ms, &stop)?,
-                };
-                // A short fade on early response avoids truncating a sine peak.
-                let frames = (self.rate as usize / 200).max(2);
-                for (index, chunk) in self.pcm.chunks_mut(frames * 8).enumerate() {
-                    if stop.load(Ordering::Relaxed) {
-                        if index != 0 {
-                            fade(chunk);
-                            stream.send(chunk)?;
-                        }
-                        break;
-                    }
-                    stream.send(chunk)?;
-                }
-                drop(stream.0.stdin.take());
-                if !stream.0.wait().is_ok_and(|s| s.success()) {
-                    return Err(Error::Audio("pw-cat playback failed"));
-                }
-                Ok(())
-            });
-            let response = loop {
-                match keys.poll() {
-                    Ok(None) if !worker.is_finished() => thread::sleep(Duration::from_millis(3)),
-                    other => break other,
-                }
-            };
-            stop.store(true, Ordering::Relaxed);
-            let response = response?;
-            if let Some(heard) = response {
-                println!("\r{:<54}", if heard { "Heard" } else { "Not heard" });
-            } else if !t.replay {
-                prompt("Repeating")?;
+        if !self.linked()? {
+            return Err(Error::Audio("EasyEffects output route changed"));
+        }
+        self.check_bypass()?;
+        // Account for elapsed wpctl and route checks inside the gap.
+        let due = self.finished + Duration::from_millis(t.gap_ms);
+        loop {
+            if let Some(answer) = keys.poll()?
+                && t.replay
+            {
+                self.finished = Instant::now();
+                return Ok(Some(confirm(answer)));
             }
-            worker.join().map_err(|_| Error::Internal)??;
-            Ok(response)
-        })
+            if Instant::now() >= due {
+                break;
+            }
+            thread::sleep(POLL);
+        }
+        prompt(if t.replay { "Repeat" } else { "Listen" })?;
+        self.stop.store(false, Ordering::Release);
+        self.requests.try_send(t).map_err(|_| STALLED)?;
+        let start = Instant::now();
+        let result = loop {
+            match keys.poll() {
+                Ok(None) => {}
+                response => {
+                    // A pause must also stop the writer before restoring volume.
+                    self.stop.store(true, Ordering::Release);
+                    if let Ok(Some(heard)) = response {
+                        confirm(heard);
+                    }
+                    self.done
+                        .recv_timeout(Duration::from_secs(1))
+                        .map_err(|_| STALLED)?;
+                    break response?;
+                }
+            }
+            match self.done.try_recv() {
+                Ok(()) => break None,
+                Err(TryRecvError::Empty) if start.elapsed() < Duration::from_secs(2) => {
+                    thread::sleep(POLL)
+                }
+                _ => return Err(STALLED),
+            }
+        };
+        self.finished = Instant::now();
+        if result.is_none() {
+            prompt("Repeating")?;
+        }
+        Ok(result)
     }
+}
+fn confirm(heard: bool) -> bool {
+    println!("\r{:<54}", if heard { "Heard" } else { "Not heard" });
+    heard
 }
 
 fn prompt(status: &str) -> Result<()> {
-    print!("\r{status}  [Space] Heard  [N] Not heard  [P] Pause");
+    print!("\r{status}  [Space] Heard  [N] Not heard  [P] Pause   ");
     std::io::stdout()
         .flush()
         .map_err(|_| Error::Audio("terminal unavailable"))

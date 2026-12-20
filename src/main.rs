@@ -346,7 +346,7 @@ fn run() -> Result<()> {
     }
     if sub == "check" {
         let ee = preset::detect(skip)?;
-        return audio::Pipe::new(&audio::Sink::detect()?, &ee).check();
+        return audio::Pipe::new(&audio::Sink::detect()?, &ee)?.check();
     }
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
     let file = dir.join("session.json");
@@ -368,7 +368,7 @@ fn run() -> Result<()> {
     let mut sink = audio::Sink::detect()?;
     if testing && s.next().is_some() {
         // UNVERIFIED on physical hardware. This is a pacing estimate, not a timeout.
-        println!("Estimate 5–9 minutes for a full test. Pause with p, q, Esc or Ctrl-C.");
+        println!("Estimate 2–4 minutes with prompt answers. Pause with p, q, Esc or Ctrl-C.");
         println!("Tap Space for heard or N for not heard. Wait to repeat at the same level.");
         println!(
             "WARNING • 100% device volume before each tone. Stop other audio and notifications.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
@@ -394,7 +394,7 @@ fn run() -> Result<()> {
             .map_err(|_| Error::State)?;
         lock.try_lock().map_err(|_| Error::State)?;
         let save = |s: &Session| atomic(&file, &s.value()).map_err(|_| Error::State);
-        let mut player = audio::Pipe::new(&sink, &ee);
+        let mut player = audio::Pipe::new(&sink, &ee)?;
         player.check()?;
         let mut keys = audio::Terminal::open()?;
         save(&s)?;
