@@ -72,6 +72,7 @@ fn simulate(mut s: Session) -> Session {
     })
     .unwrap();
     assert_eq!(player.calls, volume.calls);
+    assert_eq!(player.calls, 135);
     assert!(volume.paused);
     println!(
         "{} presentations including practice and catches",
@@ -117,6 +118,30 @@ fn pause_restores_volume() {
     .run(&mut s, |_| panic!());
     assert!(matches!(result, Err(Error::Pause)));
     assert!(vol.paused && s.ears[0].is_empty());
+}
+#[test]
+fn starting_levels_use_only_same_ear_neighbors_and_respect_bounds() {
+    let mut s = session();
+    let start = |s: &Session, hz| {
+        s.start(Task {
+            ear: 0,
+            hz,
+            retest: hz == 1000,
+        })
+    };
+    s.ears[1].insert(750, -40);
+    assert_eq!(start(&s, 750), START);
+    s.ears[0].insert(1000, -75);
+    assert_eq!(start(&s, 500), -80);
+    assert_eq!(start(&s, 2000), -80);
+    s.ears[0].extend([(500, -90), (2000, -40)]);
+    assert_eq!(start(&s, 250), START);
+    assert_eq!(start(&s, 3000), -65);
+    assert_eq!(start(&s, 1000), -80);
+    s.ears[0].insert(1000, -60);
+    // Log spacing puts 750 Hz 58.5% of the way from 500 to 1000 Hz.
+    // The prediction rounds from -72.45 to -70 before stepping down.
+    assert_eq!(start(&s, 750), -75);
 }
 #[test]
 fn staircase_ignores_descending_and_counts_misses() {

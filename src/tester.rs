@@ -76,14 +76,22 @@ impl Session {
             self.ears[t.ear].insert(t.hz, db);
         }
     }
-    fn start(&self, t: Task) -> i32 {
-        self.ears[t.ear]
-            .iter()
-            .min_by(|(a, _), (b, _)| {
-                let dist = |x: u32| (x as f64 / t.hz as f64).ln().abs();
-                dist(**a).total_cmp(&dist(**b))
-            })
-            .map_or(START, |(_, v)| (v - 10).clamp(START, -65))
+    pub(super) fn start(&self, t: Task) -> i32 {
+        let ear = &self.ears[t.ear];
+        // Inclusive bounds select the original 1 kHz reading on a retest.
+        let lower = ear.range(..=t.hz).next_back();
+        let upper = ear.range(t.hz..).next();
+        let estimate = match (lower, upper) {
+            (Some((&lo, &a)), Some((&hi, &b))) if lo != hi => {
+                let x = (t.hz as f64 / lo as f64).ln() / (hi as f64 / lo as f64).ln();
+                let db = a as f64 + x * (b - a) as f64;
+                (db / 5.).round() as i32 * 5
+            }
+            (Some((_, &db)), _) | (_, Some((_, &db))) => db,
+            (None, None) => return START,
+        };
+        // Only seed the first trial. All ascending responses must be measured anew.
+        (estimate - 5).clamp(START, -65)
     }
 }
 
