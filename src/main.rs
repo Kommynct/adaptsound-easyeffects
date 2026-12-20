@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod audio;
 mod dsp;
+mod panel;
 mod preset;
 mod tester;
 #[cfg(test)]

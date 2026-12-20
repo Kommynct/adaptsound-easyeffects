@@ -1,7 +1,8 @@
 use crate::{
     Error, Result, command,
+    panel::Panel,
     preset::Effects,
-    tester::{self, Keys, Player, Trial, Volume},
+    tester::{self, Console, Player, Trial, Update, Volume},
 };
 use serde_json::Value;
 use std::{
@@ -140,22 +141,37 @@ fn stty(args: &[&str]) -> Result<String> {
 pub struct Terminal {
     saved: String,
     tty: File,
+    panel: Panel,
 }
 impl Terminal {
     pub fn open() -> Result<Self> {
         let tty = File::open("/dev/tty").map_err(|_| Error::Audio("no controlling terminal"))?;
         let saved = stty(&["-g"])?;
         stty(&["-icanon", "-echo", "-isig", "min", "0", "time", "0"])?;
-        Ok(Self { saved, tty })
+        Ok(Self {
+            saved,
+            tty,
+            panel: Panel::new(),
+        })
     }
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = writeln!(std::io::stdout());
+        self.panel.close();
         let _ = stty(&[self.saved.trim()]);
     }
 }
-impl Keys for Terminal {
+impl Console for Terminal {
+    fn show(&mut self, update: Update) -> Result<()> {
+        if matches!(update, Update::Track { .. }) {
+            let size = stty(&["size"])?;
+            if let Some((rows, cols)) = size.trim().split_once(' ') {
+                self.panel
+                    .resize(rows.parse().unwrap_or(0), cols.parse().unwrap_or(0));
+            }
+        }
+        self.panel.show(update)
+    }
     fn poll(&mut self) -> Result<Option<bool>> {
         let mut buf = [0; 64];
         let n = self
@@ -335,7 +351,7 @@ impl<'a> Pipe<'a> {
     }
 }
 impl Player for Pipe<'_> {
-    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>> {
+    fn play(&mut self, t: Trial, keys: &mut dyn Console) -> Result<Option<bool>> {
         if !self.linked()? {
             return Err(Error::Audio("EasyEffects output route changed"));
         }
@@ -347,14 +363,17 @@ impl Player for Pipe<'_> {
                 && t.replay
             {
                 self.finished = Instant::now();
-                return Ok(Some(confirm(answer)));
+                keys.show(Update::Answer(answer))?;
+                return Ok(Some(answer));
             }
             if Instant::now() >= due {
                 break;
             }
             thread::sleep(POLL);
         }
-        prompt(if t.replay { "Repeat" } else { "Listen" })?;
+        if !t.replay {
+            keys.show(Update::Listen)?;
+        }
         self.stop.store(false, Ordering::Release);
         self.requests.try_send(t).map_err(|_| STALLED)?;
         let start = Instant::now();
@@ -365,7 +384,7 @@ impl Player for Pipe<'_> {
                     // A pause must also stop the writer before restoring volume.
                     self.stop.store(true, Ordering::Release);
                     if let Ok(Some(heard)) = response {
-                        confirm(heard);
+                        keys.show(Update::Answer(heard))?;
                     }
                     self.done
                         .recv_timeout(Duration::from_secs(1))
@@ -382,24 +401,9 @@ impl Player for Pipe<'_> {
             }
         };
         self.finished = Instant::now();
-        if result.is_none() {
-            prompt("Repeating")?;
-        }
         Ok(result)
     }
 }
-fn confirm(heard: bool) -> bool {
-    println!("\r{:<54}", if heard { "Heard" } else { "Not heard" });
-    heard
-}
-
-fn prompt(status: &str) -> Result<()> {
-    print!("\r{status}  [Space] Heard  [N] Not heard  [P] Pause   ");
-    std::io::stdout()
-        .flush()
-        .map_err(|_| Error::Audio("terminal unavailable"))
-}
-
 fn fade(buf: &mut [u8]) {
     let frames = buf.as_chunks_mut::<8>().0;
     let last = frames.len().saturating_sub(1);

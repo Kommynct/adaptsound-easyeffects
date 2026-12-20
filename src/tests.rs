@@ -7,7 +7,7 @@ struct Mock {
     calls: usize,
     paused: bool,
 }
-impl Keys for Mock {
+impl Console for Mock {
     fn poll(&mut self) -> Result<Option<bool>> {
         if self.paused {
             Err(Error::Pause)
@@ -41,7 +41,7 @@ fn listener(t: Task) -> i32 {
     })[t.ear]
 }
 impl Player for Mock {
-    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>> {
+    fn play(&mut self, t: Trial, keys: &mut dyn Console) -> Result<Option<bool>> {
         keys.poll()?;
         self.calls += 1;
         assert!(t.db < CEILING && (125..=175).contains(&t.gap_ms));
@@ -387,7 +387,7 @@ fn unanswered_trials_replay_without_advancing_the_staircase() {
         answered: usize,
     }
     impl Player for Repeat {
-        fn play(&mut self, t: Trial, _: &mut dyn Keys) -> Result<Option<bool>> {
+        fn play(&mut self, t: Trial, _: &mut dyn Console) -> Result<Option<bool>> {
             if let Some(previous) = self.previous.take() {
                 assert!(t.replay && (275..=325).contains(&t.gap_ms));
                 assert_eq!(t.task, previous.task);
@@ -421,7 +421,7 @@ fn unanswered_trials_replay_without_advancing_the_staircase() {
 fn clearer_practice_does_not_replace_threshold_search() {
     struct Practice(Vec<i32>, i32);
     impl Player for Practice {
-        fn play(&mut self, t: Trial, _: &mut dyn Keys) -> Result<Option<bool>> {
+        fn play(&mut self, t: Trial, _: &mut dyn Console) -> Result<Option<bool>> {
             self.0.push(t.db);
             assert_eq!(t.task.hz, 1000);
             assert!(!t.silent && !t.replay);

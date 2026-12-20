@@ -1,4 +1,4 @@
-use crate::{Error, Result, Session, dsp::class};
+use crate::{Error, Result, Session};
 use std::{fs::File, io::Read};
 
 // Design limits in digital peak dBFS. UNVERIFIED: acoustic output at the ear.
@@ -98,9 +98,23 @@ pub struct Trial {
 
 pub trait Player {
     // None means replay the identical stimulus, never a negative answer.
-    fn play(&mut self, t: Trial, keys: &mut dyn Keys) -> Result<Option<bool>>;
+    fn play(&mut self, t: Trial, keys: &mut dyn Console) -> Result<Option<bool>>;
 }
-pub trait Keys {
+#[derive(Clone, Copy)]
+pub enum Update {
+    Track {
+        task: Task,
+        done: usize,
+        total: usize,
+        practice: bool,
+    },
+    Listen,
+    Answer(bool),
+}
+pub trait Console {
+    fn show(&mut self, _update: Update) -> Result<()> {
+        Ok(())
+    }
     fn poll(&mut self) -> Result<Option<bool>>;
 }
 pub trait Volume {
@@ -110,7 +124,7 @@ pub trait Volume {
 
 pub struct Test<'a> {
     pub player: &'a mut dyn Player,
-    pub keys: &'a mut dyn Keys,
+    pub keys: &'a mut dyn Console,
     pub volume: &'a mut dyn Volume,
     pub random: File,
 }
@@ -158,25 +172,22 @@ impl Test<'_> {
             let total = s.plan().len();
             let done =
                 s.ears.iter().map(|m| m.len()).sum::<usize>() + s.repeat.iter().flatten().count();
-            let ear = EAR[t.ear];
+            let track = |practice| Update::Track {
+                task: t,
+                done,
+                total,
+                practice,
+            };
             let mut start = s.start(t);
             if s.ears[t.ear].is_empty() {
-                println!("Practice • {ear} • 1000 Hz baseline • Space when clear, N to raise");
+                self.keys.show(track(true))?;
                 let mut db = PRACTICE;
                 while !self.present(t, db, false)? {
                     db += 5;
                 }
                 start = if db == PRACTICE { START } else { db - 10 };
-                println!("Practice complete • now count even faint tones");
             }
-            println!(
-                "{} / {total} • {ear} • {} Hz {}{} • ~{} min left",
-                done + 1,
-                t.hz,
-                class(t.hz),
-                if t.retest { " retest" } else { "" },
-                ((total - done) * 8).div_ceil(60)
-            );
+            self.keys.show(track(false))?;
             let mut count = 0;
             let db = threshold(start, |level| {
                 count += 1;
