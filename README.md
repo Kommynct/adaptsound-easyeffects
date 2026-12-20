@@ -82,7 +82,7 @@ loss_e(f) = T_e(f) − Tf(f) − A
 gain_e(f) = clamp(0.5 × loss_e(f), lower, cap)
 ```
 
-The default, `boost-only`, leaves negative corrections at zero. Choose `boost+cut` to keep signed corrections down to −cap. That can preserve a left/right difference when both ears fall below the shared reference. It can also apply cuts caused by headphone fit or inconsistent responses. Both modes use the same listening test.
+New profiles default to `boost+cut`, which allows corrections from −cap to +cap. This can preserve a left/right difference when both ears fall below the shared reference. It can also apply cuts caused by headphone fit or inconsistent responses. Choose `boost-only` to set negative corrections to zero. Both modes use the same listening test. Resuming a test or generating a preset from a saved session keeps the original mode.
 
 A shared anchor retains the inter-ear difference before half-gain and clipping. Cap defaults to 6 dB per Bell, configurable from 0 to 12. Overlapping filters can produce a larger total. **Unverified** complete NAL-RP coefficients from [Byrne and Dillon (1986)](https://pubmed.ncbi.nlm.nih.gov/3743918/) and [Byrne, Parkinson and Newall (1990)](https://pubmed.ncbi.nlm.nih.gov/2307302/). Only the requested half-gain rule is used.
 

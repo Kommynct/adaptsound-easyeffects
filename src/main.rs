@@ -195,9 +195,9 @@ impl Session {
             ..Self::default()
         })
     }
-    fn prompt() -> Result<Self> {
+    fn prompt(ask: impl Fn(&str, &str) -> Result<String>) -> Result<Self> {
         let name = ask("Profile name", "AdaptSound")?;
-        let mode = ask("Mode (boost-only | boost+cut)", "boost-only")?;
+        let mode = ask("Mode (boost+cut | boost-only)", "boost+cut")?;
         let cap = ask("Cap in dB (0–12)", "6")?
             .parse()
             .map_err(|_| Error::Input("invalid cap"))?;
@@ -352,7 +352,7 @@ fn run() -> Result<()> {
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
     let file = dir.join("session.json");
     let mut s = if testing && !resume {
-        Session::prompt()?
+        Session::prompt(ask)?
     } else {
         let v = serde_json::from_slice(&fs::read(&file).map_err(|_| Error::State)?)
             .map_err(|_| Error::State)?;

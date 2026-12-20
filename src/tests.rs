@@ -58,8 +58,7 @@ fn session() -> Session {
     )
     .unwrap()
 }
-fn simulate() -> Session {
-    let mut s = session();
+fn simulate(mut s: Session) -> Session {
     let (mut player, mut keys, mut volume) = (Mock::default(), Mock::default(), Mock::default());
     Test {
         player: &mut player,
@@ -81,8 +80,15 @@ fn simulate() -> Session {
     s
 }
 #[test]
+fn new_profiles_default_to_cuts_and_saved_profiles_keep_their_mode() {
+    let fresh = Session::prompt(|_, default| Ok(default.into())).unwrap();
+    assert!(fresh.cut);
+    assert!(Session::decode(&fresh.value()).unwrap().cut);
+    assert!(!Session::decode(&session().value()).unwrap().cut);
+}
+#[test]
 fn simulated_report() {
-    let s = simulate();
+    let s = simulate(Session::prompt(|_, default| Ok(default.into())).unwrap());
     assert_eq!(s.ears[0].len(), 9);
     assert_eq!(s.ears[1][&375], -55);
     assert_eq!(s.repeat, [Some(-75), Some(-70)]);
@@ -177,7 +183,7 @@ fn channels_and_envelope() {
 }
 #[test]
 fn gain_anchor_cap_asymmetry_and_unverified_inserts() {
-    let mut s = simulate();
+    let mut s = simulate(session());
     let b = bands(&s);
     let get = |v: &[Band], f: f64| v.iter().find(|b| b.hz == f).unwrap().gain;
     assert_eq!(get(&b, 1000.), [0., 2.5]);
@@ -414,7 +420,7 @@ fn unanswered_trials_replay_without_advancing_the_staircase() {
     .run(&mut s, |_| Ok(()))
     .unwrap();
     assert_eq!(volume.calls, player.answered * 2);
-    assert_eq!(s.value(), simulate().value());
+    assert_eq!(s.value(), simulate(session()).value());
 }
 
 #[test]
