@@ -1,0 +1,102 @@
+# adaptsound
+
+A Linux terminal listening test that builds a separate left and right EQ for a pair of headphones. It measures relative thresholds through your current EasyEffects output chain. Loading the result **replaces that chain and its blocklist** with the new equalizer, an optional limiter and an empty blocklist. Save your current preset first. A response measured through an existing EQ can include its coloration.
+
+**Before starting** stop other playback, silence notifications and lower any external amplifier. The test sets the default output to **100% before every presentation**. Other programs can play at that volume too. The digital ceiling applies only to the generated samples. Headphone sensitivity, gain, effects and fit determine sound pressure at your ears. Avoid testing on a system whose level you cannot control. Stop immediately for discomfort. See [WHO safe listening guidance](https://www.who.int/news-room/questions-and-answers/item/deafness-and-hearing-loss-safe-listening/).
+
+This is uncalibrated, level-dependent personal EQ. It cannot measure dB HL, establish a safe exposure, diagnose hearing loss or replace clinical audiometry. There is no masking. A response may come from the opposite ear. Ambient noise, Bluetooth processing, crossfeed, auto-gain and headphone leakage can bias the results.
+
+## Use
+
+Keep EasyEffects running with bypass off, select the physical stereo headphones as the system default and use the same device and settings throughout. The supported schema is EasyEffects **8.3.3** with the LSP plugins described below. Build on Linux with the pinned Nix flake or Rust 1.99 as tested.
+
+```sh
+nix run . -- check
+nix run . -- run
+```
+
+```sh
+cargo build --release --locked
+./target/release/adaptsound --help
+./target/release/adaptsound test
+./target/release/adaptsound test --resume
+./target/release/adaptsound generate --strict-headroom
+./target/release/adaptsound load
+```
+
+| Command | Action |
+|---|---|
+| `check` | Send only silence, check both links, bypass and sink rate. Leave device volume alone. |
+| `run` or no command | Test, generate, then load once. |
+| `test` | Collect thresholds, save state and preview gains and headroom. |
+| `generate` | Write a preset from the last complete test at the current sink rate. |
+| `load` | Load the existing preset named by the completed session. |
+
+Enter a name, mode, gain cap, headphone type and better ear. Press Enter for left if unsure. Type `start` at the warning. **Tap Space once** when you hear a pulse pair, even faintly. Otherwise wait. Use `p`, `q`, Escape or Ctrl-C to pause. Resume with `run --resume` or `test --resume`. The current frequency restarts. A new test replaces the previous session once the silent check passes. The normal exit path, including a pause or a measurement failure, restores the initial volume at the precision reported by wpctl. A forced kill, device loss or external signal can prevent restoration. Check volume before resuming other audio.
+
+`--strict-headroom` selects the impulse bound. `--no-limiter` omits the limiter. Specify these again when generating from state. `--debug` enables command diagnostics. A complete run typically needs about 5–9 minutes by design. The 15-minute goal is flexible. No deadline forces an incomplete result.
+
+State is a single private file at `$XDG_STATE_HOME/adaptsound/session.json`, defaulting to `~/.local/state/adaptsound/session.json`. Checkpoints follow each completed threshold. Writes use a temporary file in the destination directory, mode 0600, file sync, rename and directory sync. Keep the session private. It contains the chosen name and listening results.
+
+## Measurement
+
+The modified Hughson–Westlake staircase follows the abbreviated ascending rule in [ISO 8253-1:2010 §6.2](https://standards.iteh.ai/catalog/standards/cen/b5d6089a-99c2-4a78-9086-be7da495e999/en-iso-8253-1-2010) and [ASHA, Threshold Measurement Procedure](https://www.asha.org/policy/GL2005-00014/). The [BSA 2018 procedure, lines 162–184](https://www.thebsa.org.uk/wp-content/uploads/2024/01/Recommended-Procedure-Pure-Tone-Audiometry-2018.pdf) also specifies the step sizes and allows a wider response series. These references describe controlled audiometry. The following adaptations suit a self-administered test.
+
+* A hit steps down 10 dB. A miss steps up 5 dB. Only levels reached on an upward step count. Accept the lowest qualifying level once two of the last three ascending visits at that level are hits, including two of two. Ignore initial and descending hits for that count. Stop an inconsistent track after 40 presentations.
+* Begin each ear with 1 kHz practice at −90 dBFS peak. Increase by 5 dB until heard. Start that threshold 10 dB lower. For subsequent tracks, start 10 dB below the nearest measured frequency, constrained to −90 through −65 dBFS to save time. The allowed range starts at −120 dBFS and ends **before −35 dBFS**. The loudest possible 5 dB step is −40 dBFS. Crossing either boundary stops the test. No preset is generated from missing thresholds.
+* Each one-second presentation has two 450 ms sine pulses with 20 ms raised-cosine attack and release and 50 ms of silence per half-second. ASHA and ISO describe 1–2 seconds, BSA describes 1–3 seconds. One second keeps the test brief. Space is accepted during playback through 550 ms after the player finishes. The next stream starts with 350–1115 ms of randomized silence, in addition to setup time. Every fourth track starting with track three includes a silent catch before trial three. Catch responses are reported separately.
+* Play the better ear first, then the other. In each ear use 1000, 2000, 3000, 4000, 6000, 8000, 500 and 250 Hz. Add triggered points in both ears, then retest 1000 Hz in each ear. A difference greater than 5 dB from the initial 1000 Hz is flagged. Keep the initial reading for gain mapping. ASHA supports the 20 dB interoctave rule from 500 to 2000 Hz. Extending it down to 250 Hz, moving both retests to the end and the class labels are project choices.
+
+| Class | Hz | When |
+|---|---|---|
+| Baseline | 250, 500, 1000, 2000, 4000, 8000 | Both ears, including the final 1000 Hz check |
+| Extension | 3000, 6000 | Both ears every time, covering the two upper octaves |
+| Extension | 375, 750, 1500 | The corresponding octave endpoints differ by ≥20 dB in either ear |
+
+### Asymmetry
+
+Show the absolute left/right difference at every frequency. [BSA 2018, lines 278–283 and masking rule 1, line 334](https://www.thebsa.org.uk/wp-content/uploads/2024/01/Recommended-Procedure-Pure-Tone-Audiometry-2018.pdf#page=16) gives a 40 dB criterion for circumaural and supra-aural earphones. For over-ear and on-ear, differences ≥40 dB therefore receive “threshold may be unreliable”. This is a screening heuristic on relative readings. It never blocks or changes gains.
+
+BSA's 55 dB insert criterion assumes correct insertion. [Munro and Agnew (1999)](https://doi.org/10.3109/03005369909090106) examined specific transducers. **Unverified** for generic consumer in-ear products and their fit. For that choice the CLI prints “interaural attenuation not verified for in-ear” and the differences without a crossover flag.
+
+## Gain and bandwidth
+
+Use the free-field threshold shape from [ISO 226:2003 Table 1, column Tf](https://preview.sist.si/sist-preview/34222/d93363dbdafa470aab734f04d091065b/ISO-226-2003.pdf#page=9). The exact edition is intentional. This shape supplies a reference only. The headphones remain uncalibrated. Interpolate Tf linearly in log frequency where the table lacks a test frequency.
+
+| Hz | 250 | 315 | 400 | 500 | 630 | 800 | 1000 | 1250 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tf (dB) | 11.4 | 8.6 | 6.2 | 4.4 | 3.0 | 2.2 | 2.4 | 3.5 |
+| Hz | 1600 | 2000 | 2500 | 3150 | 4000 | 5000 | 6300 | 8000 |
+| Tf (dB) | 1.7 | −1.3 | −4.2 | −6.0 | −5.4 | −1.5 | 6.0 | 12.6 |
+
+For measured peak level T in ear e, use the same anchor A for both sides.
+
+```text
+A = min(T_left(1000), T_right(1000)) − Tf(1000)
+loss_e(f) = T_e(f) − Tf(f) − A
+gain_e(f) = clamp(0.5 × loss_e(f), lower, cap)
+```
+
+The lower bound is zero for boost-only and −cap for boost+cut. A shared anchor retains the inter-ear difference before half-gain and clipping. Cap defaults to 6 dB per Bell, configurable from 0 to 12. Overlapping filters can produce a larger total. **Unverified** complete NAL-RP coefficients from [Byrne and Dillon (1986)](https://pubmed.ncbi.nlm.nih.gov/3743918/) and [Byrne, Parkinson and Newall (1990)](https://pubmed.ncbi.nlm.nih.gov/2307302/). Only the requested half-gain rule is used.
+
+Across gaps of a full octave, add a Bell at the geometric midpoint. Use cubic Hermite interpolation on log frequency with harmonic-mean slopes, zero at extrema and endpoints. The interpolation preserves the measured controls. For center f and adjacent centers a and b, use **Q = f / (√(fb) − √(af))**. Reflect the single neighbor in log frequency at each outer edge. Interpolated controls are explicitly separate from measured thresholds.
+
+## Preset and clipping
+
+The adapter uses the exact native [EasyEffects v8.3.3 source](https://github.com/wwmm/easyeffects/tree/v8.3.3/src) from the installed Nix derivation. See [preset assembly](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/presets_manager.cpp), [EQ serialization](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/equalizer_preset.cpp), [limiter serialization](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/limiter_preset.cpp), [KConfig defaults and ranges](https://github.com/wwmm/easyeffects/tree/v8.3.3/src/contents/kcfg) and [output directory selection](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/presets_directory_manager.cpp). Other versions stop with code 4. No verified instance exports were available for another version. Adding support requires checking its exact source first or, if unavailable, an export from that installation. There is no speculative schema fallback.
+
+Native takes priority over Flatpak. The output directory is `$XDG_DATA_HOME/easyeffects/output` (normally `~/.local/share/easyeffects/output`) or `~/.var/app/com.github.wwmm.easyeffects/data/easyeffects/output`. See [XDG base directories](https://specifications.freedesktop.org/basedir/latest/) and [Flatpak conventions](https://docs.flatpak.org/en/latest/conventions.html). Flatpak runtime detection remains untested. Plugin discovery checks Nix wrapper paths, LV2_PATH and common LV2 directories, or the Flatpak app deployment. A plugin hidden elsewhere can fail detection.
+
+* The output uses `equalizer#0`, split channels, IIR, decramp Off, Bell, APO (DR), x1. [EasyEffects equalizer.cpp](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/equalizer.cpp) binds LSP `para_equalizer_x32_lr`. The installed [LSP 1.2.37 source bundle](https://github.com/lsp-plugins/lsp-plugins/releases/download/1.2.37/lsp-plugins-src-1.2.37.tar.gz) maps that mode to `FLT_DR_APO_PEAKING` in `modules/lsp-plugins-para-equalizer/src/main/plug/para_equalizer.cpp`. The coefficients come from `modules/lsp-dsp-units/src/main/filters/Filter.cpp`, routines `limit_params` and `calc_apo_filter`. Installed LV2 metadata revisions are 0.41 for the EQ and 0.38 for `sc_limiter_stereo`.
+* Let w = 2π min(f, 0.49 Fs) / Fs, A = 10^(gain/40), α = sin(w) / (2 max(Q, 0.1)). Numerator coefficients are (1+αA, −2 cos w, 1−αA), denominator (1+α/A, −2 cos w, 1−α/A). Divide through by the leading denominator. Coefficients use single precision and analysis uses double. Zero-gain Bells are identities.
+* Evaluate the product of section responses over 65,537 logarithmic samples from 20 Hz through min(20 kHz, Nyquist) at the negotiated default sink rate. Refine local maxima by 32 steps of interval subdivision. Report each peak P in dB. The shared EQ input is −max(0, P_left, P_right). This targets a single steady full-scale sinusoid in the modeled range. A numerical grid, floating-point processing or a later rate change can introduce error. It does not bound arbitrary audio.
+* For strict mode compute 20 log10 of the sum of absolute impulse samples. For an input bounded by one, the triangle inequality on convolution bounds every output sample by this L1 norm. Each remaining transposed direct-form II state contributes a two-term numerator over its denominator, followed by the downstream filters. For largest pole magnitude r, each inverse denominator has norm at most 1/(1−r)² by factoring into two geometric series. Multiply by the sum of absolute numerator coefficients for each downstream stage. Include the residual bound once below 1e−10, checked every 256 samples. Fail after two million samples, on instability or if attenuation exceeds the 36 dB input range. `--strict-headroom` uses the larger L1 figure, floored at zero, for both ears. The bound covers the modeled linear EQ at sample instants. It excludes subsequent processing, intersample peaks and acoustic output.
+* If the verified [limiter](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/limiter.cpp) is available, append `limiter#0` with its KConfig defaults except a −1 dB threshold and gain boost disabled. Stereo link is 100%. This is a sample limiter. It has no role in calculating headroom.
+* [EasyEffects command handling](https://github.com/wwmm/easyeffects/blob/v8.3.3/src/command_line_parser.cpp) can load input and output presets with the same name. The CLI rejects a local input collision. Otherwise it issues `-l NAME` once, then checks the exact name via `-a output` or the output line of `-s` according to installed help. Here `-p` lists available presets only. Missing confirmation, a mismatch or failure returns 10 with the path and no retry. Confirmation verifies the last-loaded name only.
+
+## Implementation and verification
+
+* [serde_json 1.0.149](https://docs.rs/serde_json/1.0.149/serde_json/) is the sole direct Cargo dependency. It safely handles state, the PipeWire graph and preset JSON without a custom parser. Rust std handles math, files, process control and terminal reads. The [release profile](https://doc.rust-lang.org/cargo/reference/profiles.html) enables LTO and one codegen unit. PCM buffers and impulse state allocate outside their sample loops.
+* [pw-cat](https://pipewire.pages.freedesktop.org/pipewire/page_man_pw-cat_1.html) accepts raw native f32 stereo on stdin. The program targets the running EasyEffects virtual sink and checks both links to the default output with pw-link before each tone. It reads bypass with `-b 3` and never changes the chain during testing. pw-dump provides the negotiated stereo rate. [wpctl](https://pipewire.pages.freedesktop.org/wireplumber/tools/wpctl.html) checks the default ID and serial and controls volume. GNU stty provides noncanonical input. GNU timeout bounds a stalled pw-cat invocation. The Nix package supplies these tools while leaving the active EasyEffects installation up to the user.
+* The digital limits, cap, practice starting point, pulse envelope, catches, response timing, pacing estimates, 40-trial guard, interpolation, numerical resolution and limiter adjustments are engineering choices. They are neither clinical norms nor exposure limits. Physical listening, completion time, attenuation for generic earbuds and Flatpak behavior remain unverified.
+* Run `cargo test --locked` and `cargo test --locked simulated_report -- --nocapture` for the silent simulated listener. Tests cover threshold counting, bilateral extensions, state and pause, waveform isolation, gain and bandwidth, impulse norms, peak response, schema, plugin order and one-shot confirmation. See `--help` for exit codes.

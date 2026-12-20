@@ -1,0 +1,425 @@
+#![forbid(unsafe_code)]
+mod audio;
+mod dsp;
+mod preset;
+mod tester;
+#[cfg(test)]
+mod tests;
+
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    io::{self, Write},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    process::{Command, ExitCode},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tester::{EAR, Test};
+
+const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--strict-headroom] [--no-limiter] [--debug]
+run (default)   test, write an output preset and load it once
+test            test and save only
+generate        use the last complete test and write a preset
+load            load the saved profile's preset once
+check           verify the route with digital silence and unchanged volume
+--resume        continue the saved test from the last completed frequency
+--strict-headroom   apply the impulse L1 bound instead of the sine peak
+--no-limiter    omit the post-EQ limiter
+--debug         show command diagnostics
+Space = heard, no key = missed, p / q / Esc / Ctrl-C = save and pause.
+Exit codes
+0 success   2 usage/input   3 missing EasyEffects   4 schema unknown
+5 audio/terminal   6 level limit   7 inconsistent responses   8 state
+9 preset write   10 load unconfirmed   11 headroom   12 paused   13 internal";
+static DEBUG: AtomicBool = AtomicBool::new(false);
+#[derive(Debug)]
+enum Error {
+    Input(&'static str),
+    Missing,
+    Schema(String),
+    Audio(&'static str),
+    Limit,
+    Inconsistent,
+    State,
+    Write,
+    Load(PathBuf),
+    Dsp,
+    Pause,
+    Internal,
+}
+type Result<T> = std::result::Result<T, Error>;
+impl Error {
+    fn explain(self) -> (u8, String) {
+        match self {
+            Self::Input(m) => (2, m.into()),
+            Self::Missing => (3, "EasyEffects unavailable".into()),
+            Self::Schema(v) => (4, format!("schema unknown for {v}, no preset written")),
+            Self::Audio(m) => (5, m.into()),
+            Self::Limit => (6, "level limit reached, stopping without a preset".into()),
+            Self::Inconsistent => (
+                7,
+                "inconsistent responses, stopping without a preset".into(),
+            ),
+            Self::State => (8, "state missing, invalid, busy or inaccessible".into()),
+            Self::Write => (9, "could not write preset".into()),
+            Self::Load(path) => (
+                10,
+                format!(
+                    "load not confirmed, check file and conflicting input name at {}",
+                    path.display()
+                ),
+            ),
+            Self::Dsp => (11, "headroom cannot be bounded within EQ range".into()),
+            Self::Pause => (12, "paused, use --resume to continue".into()),
+            Self::Internal => (13, "internal error".into()),
+        }
+    }
+}
+fn main() -> ExitCode {
+    std::panic::set_hook(Box::new(|_| {}));
+    if let Err(err) = std::panic::catch_unwind(run).unwrap_or(Err(Error::Internal)) {
+        let (code, s) = err.explain();
+        let _ = writeln!(io::stderr(), "adaptsound: {}", s.replace(['\n', '\r'], " "));
+        return code.into();
+    }
+    ExitCode::SUCCESS
+}
+fn command(c: &mut Command) -> Option<String> {
+    let out = c.env("LC_ALL", "C").output();
+    if DEBUG.load(Ordering::Relaxed) {
+        eprintln!(
+            "{c:?} {:?}",
+            out.as_ref()
+                .map(|o| (o.status, String::from_utf8_lossy(&o.stderr)))
+        );
+    }
+    let o = out.ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+fn home() -> Result<PathBuf> {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or(Error::State)
+}
+fn xdg(key: &str, fallback: &str) -> Result<PathBuf> {
+    Ok(env::var_os(key)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or(home()?.join(fallback)))
+}
+fn atomic(path: &Path, value: &Value) -> io::Result<()> {
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".adaptsound-{}.tmp", std::process::id()));
+    let mut f = File::options()
+        .create_new(true)
+        .mode(0o600)
+        .write(true)
+        .open(&tmp)?;
+    let result = (|| {
+        serde_json::to_writer_pretty(&mut f, value)?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)?;
+        File::open(dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+fn ask(label: &str, default: &str) -> Result<String> {
+    print!("{label} [{default}] ");
+    io::stdout()
+        .flush()
+        .map_err(|_| Error::Input("terminal unavailable"))?;
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
+        return Err(Error::Input("input closed"));
+    }
+    Ok(if line.trim().is_empty() {
+        default
+    } else {
+        line.trim()
+    }
+    .to_owned())
+}
+#[derive(Debug, Default)]
+struct Session {
+    name: String,
+    cut: bool,
+    cap: f64,
+    kind: String,
+    first: usize,
+    ears: [BTreeMap<u32, i32>; 2],
+    repeat: [Option<i32>; 2],
+    catches: u32,
+    false_alarms: u32,
+}
+impl Session {
+    fn new(name: String, mode: &str, cap: f64, kind: String, first: &str) -> Result<Self> {
+        if name.is_empty()
+            || name.len() > 96
+            || name.trim() != name
+            || name.starts_with(['.', '-'])
+            || name
+                .chars()
+                .any(|c| !c.is_alphanumeric() && !" _-".contains(c))
+        {
+            return Err(Error::Input(
+                "use letters, digits, spaces, underscores or hyphens in the profile name",
+            ));
+        }
+        if !(0.0..=12.0).contains(&cap)
+            || !matches!(mode, "boost-only" | "boost+cut")
+            || !matches!(&*kind, "over-ear" | "on-ear" | "in-ear")
+            || !EAR.contains(&first)
+        {
+            return Err(Error::Input(
+                "invalid mode, cap (0–12 dB), headphone type or ear",
+            ));
+        }
+        Ok(Self {
+            name,
+            cut: mode == "boost+cut",
+            cap,
+            kind,
+            first: usize::from(first == "right"),
+            ..Self::default()
+        })
+    }
+    fn prompt() -> Result<Self> {
+        let name = ask("Profile name", "AdaptSound")?;
+        let mode = ask("Mode (boost-only | boost+cut)", "boost-only")?;
+        let cap = ask("Cap in dB (0–12)", "6")?
+            .parse()
+            .map_err(|_| Error::Input("invalid cap"))?;
+        let kind = ask("Headphones (over-ear | on-ear | in-ear)", "over-ear")?;
+        let first = ask("Better ear (left | right, Enter if unsure)", "left")?;
+        Self::new(name, &mode, cap, kind, &first)
+    }
+    fn value(&self) -> Value {
+        let mut results = Vec::new();
+        for t in self.plan() {
+            let db = if t.retest {
+                self.repeat[t.ear]
+            } else {
+                self.ears[t.ear].get(&t.hz).copied()
+            };
+            if let Some(v) = db {
+                results.push(json!([t.ear, t.hz, t.retest, v]));
+            }
+        }
+        json!({"version":1,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
+            "cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
+            "catches":self.catches,"false-alarms":self.false_alarms})
+    }
+    fn decode(v: &Value) -> Option<Self> {
+        if v["version"] != 1 {
+            return None;
+        }
+        let mut s = Self::new(
+            v["name"].as_str()?.into(),
+            v["mode"].as_str()?,
+            v["cap"].as_f64()?,
+            v["kind"].as_str()?.into(),
+            v["first"].as_str()?,
+        )
+        .ok()?;
+        for row in v["results"].as_array()? {
+            let t = s.next()?;
+            let db = i32::try_from(row[3].as_i64()?).ok()?;
+            if row != &json!([t.ear, t.hz, t.retest, db])
+                || !(tester::FLOOR..tester::CEILING).contains(&db)
+                || db % 5 != 0
+            {
+                return None;
+            }
+            s.record(t, db);
+        }
+        s.catches = v["catches"].as_u64()?.try_into().ok()?;
+        s.false_alarms = v["false-alarms"].as_u64()?.try_into().ok()?;
+        (s.false_alarms <= s.catches && s.catches <= 24).then_some(s)
+    }
+    fn warning(&self, diff: u32) -> &'static str {
+        // BSA 2018 rule 1, supra/circumaural. UNVERIFIED: arbitrary
+        // in-ear products are not necessarily correctly fitted clinical inserts.
+        if self.kind != "in-ear" && diff >= 40 {
+            "threshold may be unreliable"
+        } else {
+            ""
+        }
+    }
+    fn report(&self, bands: &[dsp::Band], h: &dsp::Headroom, strict: bool) {
+        println!(
+            "{} • {} • half-gain • {} • cap {} dB",
+            self.name,
+            self.kind,
+            if self.cut { "boost+cut" } else { "boost-only" },
+            self.cap
+        );
+        println!(
+            "Headroom (dB)          Left    Right\nSine peak           {:7.3}  {:7.3}\nImpulse L1          {:7.3}  {:7.3}",
+            h.peak[0], h.peak[1], h.l1[0], h.l1[1]
+        );
+        println!(
+            "Shared EQ input {:+.3} dB ({})",
+            h.input,
+            if strict { "L1" } else { "sine peak" }
+        );
+        println!("Catch responses {}/{}", self.false_alarms, self.catches);
+        if self.kind == "in-ear" {
+            println!("interaural attenuation not verified for in-ear")
+        }
+        println!(
+            "Relative audiogram • pulsed sine • dBFS peak • no masking\n   Hz  class       left right |Δ| dB"
+        );
+        for (&f, &l) in &self.ears[0] {
+            let r = self.ears[1][&f];
+            let d = l.abs_diff(r);
+            println!(
+                "{f:5}  {:10} {l:5} {r:5} {d:4}  {}",
+                dsp::class(f),
+                self.warning(d)
+            );
+        }
+        let [l, r] = self.repeat.map(Option::unwrap);
+        println!(
+            " 1000  baseline   {l:5} {r:5} {:4}  retest {}",
+            l.abs_diff(r),
+            self.warning(l.abs_diff(r))
+        );
+        for (e, ear) in EAR.iter().enumerate() {
+            let d = self.ears[e][&1000].abs_diff(self.repeat[e].unwrap());
+            if retest_flag(d) {
+                println!("Flag • {ear} 1000 Hz baseline retest differs by {d} dB")
+            }
+        }
+        println!("Final Bell controls • dB\n      Hz  class             Q     left    right");
+        for b in bands {
+            println!(
+                "{:8.2}  {:12}  {:5.2}  {:+7.2}  {:+7.2}",
+                b.hz,
+                if b.measured {
+                    dsp::class(b.hz as u32)
+                } else {
+                    "interpolated"
+                },
+                b.q,
+                b.gain[0],
+                b.gain[1]
+            );
+        }
+    }
+}
+
+fn retest_flag(difference: u32) -> bool {
+    difference > 5
+}
+
+fn run() -> Result<()> {
+    let (mut sub, mut resume, mut strict, mut skip) = (None, false, false, false);
+    for arg in env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            "--debug" => DEBUG.store(true, Ordering::Relaxed),
+            "--resume" => resume = true,
+            "--strict-headroom" => strict = true,
+            "--no-limiter" => skip = true,
+            "run" | "test" | "generate" | "load" | "check" if sub.is_none() => sub = Some(arg),
+            _ => return Err(Error::Input("invalid arguments, see --help")),
+        }
+    }
+    let sub = sub.as_deref().unwrap_or("run");
+    let testing = matches!(sub, "run" | "test");
+    if resume && !testing {
+        return Err(Error::Input("--resume requires run or test"));
+    }
+    if sub == "check" {
+        let ee = preset::detect(skip)?;
+        return audio::Pipe::new(&audio::Sink::detect()?, &ee).check();
+    }
+    let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
+    let file = dir.join("session.json");
+    let mut s = if testing && !resume {
+        Session::prompt()?
+    } else {
+        let v = serde_json::from_slice(&fs::read(&file).map_err(|_| Error::State)?)
+            .map_err(|_| Error::State)?;
+        Session::decode(&v).ok_or(Error::State)?
+    };
+    let ee = preset::detect(skip)?;
+    let path = ee.dir.join(format!("{}.json", s.name));
+    if !testing && s.next().is_some() {
+        return Err(Error::State);
+    }
+    if sub == "load" {
+        return preset::load(&ee, &ee.help, &s.name, &path);
+    }
+    let mut sink = audio::Sink::detect()?;
+    if testing && s.next().is_some() {
+        // UNVERIFIED on physical hardware. This is a pacing estimate, not a timeout.
+        println!("Estimate 5–9 minutes for a full test. Pause with p, q, Esc or Ctrl-C.");
+        println!("Relative only. Tap Space once whenever you hear a pulse pair. Otherwise wait.");
+        println!(
+            "WARNING • 100% device volume before each tone. Stop other audio and notifications.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
+        );
+        println!("Only the digital signal is capped. Acoustic level is unknown.");
+        if sub == "run" {
+            println!(
+                "Loading replaces your output chain and blocklist. Save them in EasyEffects first."
+            );
+        }
+        if !resume && file.exists() {
+            println!("Starting replaces the previous test state. Use --resume to continue it.")
+        }
+        if ask("Type start to proceed", "cancel")? != "start" {
+            return Err(Error::Input("cancelled"));
+        }
+        fs::create_dir_all(&dir).map_err(|_| Error::State)?;
+        let lock = File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("lock"))
+            .map_err(|_| Error::State)?;
+        lock.try_lock().map_err(|_| Error::State)?;
+        let save = |s: &Session| atomic(&file, &s.value()).map_err(|_| Error::State);
+        let mut player = audio::Pipe::new(&sink, &ee);
+        player.check()?;
+        let mut keys = audio::Terminal::open()?;
+        save(&s)?;
+        Test {
+            player: &mut player,
+            keys: &mut keys,
+            volume: &mut sink,
+            random: File::open("/dev/urandom")
+                .map_err(|_| Error::Audio("missing random source"))?,
+        }
+        .run(&mut s, save)?;
+    }
+
+    let bands = dsp::bands(&s);
+    let head = dsp::analyze(&bands, sink.rate, strict)?;
+    let mut result = Ok(());
+    if sub != "test" {
+        if path.exists() && ask("Replace existing output preset? Type yes", "no")? != "yes" {
+            return Err(Error::Input("cancelled"));
+        }
+        atomic(&path, &preset::preset(&bands, head.input, ee.limiter)).map_err(|_| Error::Write)?;
+        println!("Preset saved to {}", path.display());
+        if sub == "run" {
+            result = preset::load(&ee, &ee.help, &s.name, &path)
+        }
+    }
+    s.report(&bands, &head, strict);
+    result
+}
