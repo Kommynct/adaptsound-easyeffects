@@ -132,29 +132,60 @@ impl Panel {
                         (false, false) => "Count even faint tones.",
                     };
                     at(7, 0, format_args!("{hint:<w$}"));
-                    if w >= 40 {
+                    if w >= 48 {
                         at(9, 0, format_args!("{accent}[Space]{reset} Heard"));
-                        at(9, (w - 9) / 2, format_args!("{accent}[N]{reset} Not heard"));
+                        at(
+                            9,
+                            13 + (w - 43) / 3,
+                            format_args!("{accent}[N]{reset} Not heard"),
+                        );
+                        at(
+                            9,
+                            w - 17 - (w - 43) / 3,
+                            format_args!("{accent}[U]{reset} Undo"),
+                        );
                         at(9, w - 9, format_args!("{accent}[P]{reset} Pause"));
                     } else {
                         at(9, 0, format_args!("{accent}Space{reset} Yes"));
-                        at(9, (w - 4) / 2, format_args!("{accent}N{reset} No"));
+                        at(9, 9 + (w - 26) / 3, format_args!("{accent}N{reset} No"));
+                        at(
+                            9,
+                            w - 13 - (w - 26) / 3,
+                            format_args!("{accent}U{reset} Undo"),
+                        );
                         at(9, w - 7, format_args!("{accent}P{reset} Pause"));
                     }
                 } else {
-                    self.compact = if cols >= 76 {
+                    self.compact = if cols >= 94 {
                         format!(
-                            "{:<9} {:>4}Hz {phase:<8} {kind:<9} {step:02}/{total:02} ~{min}m  Space Yes  N No  P Pause",
+                            "{:<9} {:>4}Hz {phase:<8} {kind:<9} {step:02}/{total:02} ~{min}m  Space Yes  N No  U Undo  P Pause",
                             ear, task.hz
                         )
                     } else {
                         format!(
-                            "{} {:>4}Hz {} {step:02}/{total:02} ~{min}m {phase:<8} Space Yes  N No  P Pause",
+                            "{} {:>4}Hz {} {step:02}/{total:02} ~{min}m {phase:<8} Space Yes  N No  U Undo  P Pause",
                             &ear[..1],
                             task.hz,
                             &kind[..1]
                         )
                     };
+                }
+            }
+            Update::Undo { remaining, undone } => {
+                self.tone = remaining;
+                self.reply = if undone { "Undone" } else { "No undo" };
+                if full {
+                    at(10, w - 20, format_args!("{bold}{:>20}", self.reply));
+                }
+            }
+            Update::Finish => {
+                let hint = "Finishing in 2s";
+                let controls = "[U] Undo    [P] Pause";
+                if full {
+                    at(7, 0, format_args!("{bold}{hint:<w$}"));
+                    at(9, 0, format_args!("{accent}{controls:<w$}"));
+                } else {
+                    self.compact = format!("{controls}  {hint}");
                 }
             }
             Update::Listen => {
@@ -209,7 +240,9 @@ mod tests {
         for cols in [32, 42, 80, 120] {
             p.resize(11, cols);
             p.render(track(true));
-            assert!(p.buf.contains("PRACTICE") && p.buf.contains("Space"));
+            assert!(
+                p.buf.contains("PRACTICE") && p.buf.contains("Space") && p.buf.contains("Undo")
+            );
             assert!(!p.buf.contains('\n'));
             p.buf.clear();
             for answer in [true, false] {
@@ -223,6 +256,18 @@ mod tests {
                 assert!(!p.buf.contains('\n'));
                 p.buf.clear();
             }
+            p.render(Update::Finish);
+            assert!(p.buf.contains("Finishing") && p.buf.contains("Undo"));
+            p.buf.clear();
+            p.render(Update::Undo {
+                remaining: 1,
+                undone: true,
+            });
+            assert!(p.buf.contains("Undone"));
+            p.buf.clear();
+            p.render(Update::Listen);
+            assert!(p.buf.contains("Tone 002"));
+            p.buf.clear();
             p.render(track(false));
             assert!(!p.buf.contains("\x1b[2J"));
             assert!(p.buf.contains("TEST"));

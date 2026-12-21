@@ -251,6 +251,15 @@ impl Console for Terminal {
         }
         self.panel.show(update)
     }
+    fn finish(&mut self) -> Result<()> {
+        self.show(Update::Finish)?;
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            self.poll()?;
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
     fn poll(&mut self) -> Result<Option<bool>> {
         let mut buf = [0; 64];
         let n = self
@@ -262,14 +271,29 @@ impl Console for Terminal {
 }
 
 fn answer(bytes: &[u8]) -> Result<Option<bool>> {
-    if bytes.iter().any(|b| matches!(b, b'p' | b'q' | 3 | 27)) {
+    if bytes
+        .iter()
+        .any(|b| matches!(b, b'p' | b'P' | b'q' | 3 | 27))
+    {
         return Err(Error::Pause);
     }
-    Ok(bytes.iter().find_map(|b| match b {
-        b' ' => Some(true),
-        b'n' | b'N' => Some(false),
-        _ => None,
-    }))
+    let mut reply = None;
+    for b in bytes {
+        match b {
+            b'u' | b'U' | 8 | 127 => {
+                // An answer and its correction can arrive in one terminal read.
+                return if reply.is_some() {
+                    Ok(None)
+                } else {
+                    Err(Error::Undo)
+                };
+            }
+            b' ' if reply.is_none() => reply = Some(true),
+            b'n' | b'N' if reply.is_none() => reply = Some(false),
+            _ => {}
+        }
+    }
+    Ok(reply)
 }
 
 const STALLED: Error = Error::Audio("pw-cat stopped or stalled");
@@ -462,11 +486,11 @@ impl Player for Pipe<'_> {
                     self.done
                         .recv_timeout(Duration::from_secs(1))
                         .map_err(|_| STALLED)?;
-                    break response?;
+                    break response;
                 }
             }
             match self.done.try_recv() {
-                Ok(()) => break None,
+                Ok(()) => break Ok(None),
                 Err(TryRecvError::Empty) if start.elapsed() < Duration::from_secs(2) => {
                     thread::sleep(POLL)
                 }
@@ -474,7 +498,7 @@ impl Player for Pipe<'_> {
             }
         };
         self.finished = Instant::now();
-        Ok(result)
+        result
     }
 }
 fn fade(buf: &mut [u8]) {
@@ -515,6 +539,11 @@ fn only_explicit_answers_count_and_pause_wins() {
     assert_eq!(answer(b"  n").unwrap(), Some(true));
     assert_eq!(answer(b"n ").unwrap(), Some(false));
     assert_eq!(answer(b"N").unwrap(), Some(false));
+    for key in [b'u', b'U', 8, 127] {
+        assert!(matches!(answer(&[key]), Err(Error::Undo)));
+        assert_eq!(answer(&[b'n', key]).unwrap(), None);
+        assert!(matches!(answer(&[key, b'P']), Err(Error::Pause)));
+    }
     assert!(matches!(answer(b" p"), Err(Error::Pause)));
 }
 

@@ -77,10 +77,9 @@ impl Player for Listener {
         Ok(Some(u < p))
     }
 }
-fn run(id: u32, case: u32, bayesian: bool) -> (Listener, Option<Session>) {
+fn run(id: u32, case: u32) -> (Listener, Option<Session>) {
     let mut s = session();
     s.cut = true;
-    s.bayesian = bayesian;
     let mut listener = Listener::new(id, case);
     let result = Test {
         player: &mut listener,
@@ -172,40 +171,30 @@ impl Stats {
 }
 
 #[test]
-#[ignore = "paired simulation benchmark"]
-fn compare_methods() {
+#[ignore = "16,000 simulated listeners"]
+fn simulate_listeners() {
     println!(
-        "case method paired failures trials MAE bias P95 >5 >10 gainMAE targetMAE extensions[extra,missed] flags[extra,missed] retests"
+        "case method completed failures trials MAE bias P95 >5 >10 gainMAE targetMAE extensions[extra,missed] flags[extra,missed] retests"
     );
-    let mut all = [Stats::default(), Stats::default()];
+    let mut all = Stats::default();
     for case in 0..8 {
-        let mut stats = [Stats::default(), Stats::default()];
-        // Development used IDs 0..500 and 10000..18000. Keep these cases separate.
+        let mut stats = Stats::default();
         let first = 20000 + case * 2000;
         for id in first..first + 2000 {
-            let results = [run(id, case, false), run(id, case, true)];
-            let paired = results.iter().all(|r| r.1.is_some());
-            for ((stat, total), (l, s)) in stats.iter_mut().zip(&mut all).zip(results) {
-                if let Some(s) = s {
-                    if paired {
-                        stat.collect(&l, &s);
-                        total.collect(&l, &s);
-                    }
-                } else {
-                    stat.failures += 1;
-                    total.failures += 1;
-                }
+            let (listener, session) = run(id, case);
+            if let Some(s) = session {
+                stats.collect(&listener, &s);
+                all.collect(&listener, &s);
+            } else {
+                stats.failures += 1;
+                all.failures += 1;
             }
         }
-        stats[0].show("HW", case);
-        stats[1].show("GP", case);
+        stats.show("GP", case);
         if case == 0 {
-            assert!(stats[1].errors.iter().all(|&x| x == 0.));
+            assert_eq!(stats.failures, 0);
+            assert!(stats.errors.iter().all(|&x| x == 0.));
         }
-        assert!(stats[1].trials < stats[0].trials);
     }
-    all[0].show("HW", 8);
-    all[1].show("GP", 8);
-    assert!(all[1].errors.iter().sum::<f64>() <= all[0].errors.iter().sum());
-    assert!(all[1].gains <= all[0].gains);
+    all.show("GP", 8);
 }

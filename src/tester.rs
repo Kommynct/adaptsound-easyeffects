@@ -1,4 +1,4 @@
-use crate::{EarOrder, Error, Result, Session};
+use crate::{Error, Result, Session};
 use std::{fs::File, io::Read};
 
 // Design limits in digital peak dBFS. UNVERIFIED: acoustic output at the ear.
@@ -12,6 +12,8 @@ pub fn pulse_frames(rate: u32) -> usize {
 pub const CEILING: i32 = -35; // exclusive
 pub const FLOOR: i32 = -120;
 pub const EAR: [&str; 2] = ["left", "right"];
+const MAX_TRACKS: usize = 2 * (8 + 3 + 1); // regular, triggered, retest
+const MAX_PRACTICE: usize = ((CEILING - PRACTICE) / 5) as usize;
 const LEGACY_ORDER: [u32; 8] = [1000, 2000, 3000, 4000, 6000, 8000, 500, 250];
 const EXTRA: [(u32, u32, u32); 3] = [(1000, 1500, 2000), (500, 750, 1000), (250, 375, 500)];
 
@@ -25,7 +27,8 @@ pub struct Task {
 impl Session {
     fn order(&self, ear: usize) -> [u32; 8] {
         let levels = &self.ears[ear];
-        if self.bayesian {
+        // Preserve the frequency order encoded by older checkpoints.
+        if matches!(self.version, 3 | 5 | 6) {
             return crate::bayes::order(levels);
         }
         // Decide only from earlier rounds so the completed prefix stays stable.
@@ -43,7 +46,7 @@ impl Session {
         [1000, 2000, a, 500, b, c, 250, d]
     }
     pub fn plan(&self) -> Vec<Task> {
-        let mut plan = Vec::with_capacity(24);
+        let mut plan = Vec::with_capacity(MAX_TRACKS);
         let ears = [self.first, 1 - self.first];
         let mut add = |ear, hz| {
             plan.push(Task {
@@ -52,7 +55,7 @@ impl Session {
                 retest: false,
             })
         };
-        if self.ear_order == EarOrder::Blocked {
+        if self.version == 1 {
             for ear in ears {
                 for hz in LEGACY_ORDER {
                     add(ear, hz);
@@ -84,7 +87,7 @@ impl Session {
                 retest: true,
             });
         }
-        if self.ear_order == EarOrder::Varied {
+        if self.version >= 4 {
             self.vary_lead(&mut plan);
         }
         plan
@@ -113,7 +116,7 @@ impl Session {
         }
     }
     pub(super) fn catch_before(&self, plan: &[Task], done: usize) -> Option<usize> {
-        if self.ear_order == EarOrder::Blocked {
+        if self.version == 1 {
             return (done % 4 == 2).then_some(3);
         }
         // One silent trial per complete group of four thresholds. Derive both
@@ -129,8 +132,7 @@ impl Session {
         } else {
             (steps(base - 1)? + group) % 4
         };
-        let positions = if self.bayesian { 2 } else { 4 };
-        (done - base == slot).then_some(2 + (steps(done - 1)? + group) % positions)
+        (done - base == slot).then_some(2 + (steps(done - 1)? + group) % 2)
     }
     pub(super) fn level(&self, t: Task) -> Option<i32> {
         if t.retest {
@@ -151,23 +153,6 @@ impl Session {
         } else {
             self.ears[t.ear].insert(t.hz, db);
         }
-    }
-    pub(super) fn start(&self, t: Task) -> i32 {
-        let ear = &self.ears[t.ear];
-        // Inclusive bounds select the original 1 kHz reading on a retest.
-        let lower = ear.range(..=t.hz).next_back();
-        let upper = ear.range(t.hz..).next();
-        let estimate = match (lower, upper) {
-            (Some((&lo, &a)), Some((&hi, &b))) if lo != hi => {
-                let x = (t.hz as f64 / lo as f64).ln() / (hi as f64 / lo as f64).ln();
-                let db = a as f64 + x * (b - a) as f64;
-                (db / 5.).round() as i32 * 5
-            }
-            (Some((_, &db)), _) | (_, Some((_, &db))) => db,
-            (None, None) => return START,
-        };
-        // Only seed the first trial. All ascending responses must be measured anew.
-        (estimate - 5).clamp(START, -65)
     }
 }
 
@@ -194,9 +179,17 @@ pub enum Update {
     },
     Listen,
     Answer(bool),
+    Undo {
+        remaining: usize,
+        undone: bool,
+    },
+    Finish,
 }
 pub trait Console {
     fn show(&mut self, _update: Update) -> Result<()> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<()> {
         Ok(())
     }
     fn poll(&mut self) -> Result<Option<bool>>;
@@ -244,7 +237,9 @@ impl Test<'_> {
         mut save: impl FnMut(&Session) -> Result<()>,
     ) -> Result<()> {
         let result = self.measure(s, &mut save);
-        self.volume.restore()?;
+        if result.is_err() {
+            self.volume.restore()?;
+        }
         result
     }
     fn measure(
@@ -252,72 +247,118 @@ impl Test<'_> {
         s: &mut Session,
         save: &mut impl FnMut(&Session) -> Result<()>,
     ) -> Result<()> {
+        // Only this run's answers can be undone. A checkpoint stores completed
+        // thresholds, so rebuilding a track needs only its original answers.
+        let mut answers =
+            Vec::with_capacity(MAX_TRACKS * (crate::bayes::MAX_PROBES + 1) + 2 * MAX_PRACTICE);
+        let mut completed = Vec::with_capacity(MAX_TRACKS);
+        let mut from = 0;
         loop {
             let plan = s.plan();
-            let total = plan.len();
             let done = s.done();
             let Some(&t) = plan.get(done) else {
                 return Ok(());
             };
-            let track = |practice| Update::Track {
-                task: t,
-                done,
-                total,
-                practice,
-            };
-            let mut start = s.start(t);
-            if s.ears[t.ear].is_empty() {
-                self.keys.show(track(true))?;
-                let mut db = PRACTICE;
-                while !self.present(t, db, false)? {
-                    db += 5;
+            let result = self
+                .track(s, &plan, done, &mut answers, from)
+                .and_then(|reading| {
+                    if done + 1 == plan.len() {
+                        self.volume.restore()?;
+                        self.keys.finish()?;
+                    }
+                    Ok(reading)
+                });
+            match result {
+                Ok((db, catch)) => {
+                    if let Some(heard) = catch {
+                        s.catches += 1;
+                        s.false_alarms += u32::from(heard);
+                    }
+                    s.record(t, db);
+                    save(s)?;
+                    completed.push((t, from, catch));
+                    from = answers.len();
                 }
-                start = if db == PRACTICE { START } else { db - 10 };
+                Err(Error::Undo) => {
+                    if answers.len() == from
+                        && let Some((prev, offset, catch)) = completed.pop()
+                    {
+                        from = offset;
+                        if prev.retest {
+                            s.repeat[prev.ear] = None;
+                        } else {
+                            s.ears[prev.ear].remove(&prev.hz);
+                        }
+                        if let Some(heard) = catch {
+                            s.catches -= 1;
+                            s.false_alarms -= u32::from(heard);
+                        }
+                        save(s)?;
+                    }
+                    let undone = answers.pop().is_some();
+                    self.keys.show(Update::Undo {
+                        remaining: answers.len(),
+                        undone,
+                    })?;
+                }
+                Err(e) => return Err(e),
             }
-            self.keys.show(track(false))?;
-            let catch = s.catch_before(&plan, done);
-            let mut count = 0;
-            let trial = |level| {
-                count += 1;
-                if catch == Some(count) {
-                    let heard = self.present(t, level, true)?;
-                    s.catches += 1;
-                    s.false_alarms += u32::from(heard);
-                }
-                self.present(t, level, false)
-            };
-            let db = if s.bayesian {
-                crate::bayes::measure(&s.ears[t.ear], t.hz, start, trial)?
-            } else {
-                threshold(start, trial)?
-            };
-            s.record(t, db);
-            save(s)?;
         }
     }
-}
 
-// Only a trial reached via a +5 step counts. Two hits in the last
-// three ascending visits at the same level suffice (including two of two).
-pub fn threshold(mut db: i32, mut trial: impl FnMut(i32) -> Result<bool>) -> Result<i32> {
-    let mut history = [0u8; ((CEILING - FLOOR) / 5) as usize];
-    let mut ascending = false;
-    for _ in 0..40 {
-        if !(FLOOR..CEILING).contains(&db) {
-            return Err(Error::Limit);
-        }
-        let heard = trial(db)?;
-        if ascending {
-            let h = &mut history[((db - FLOOR) / 5) as usize];
-            *h = (*h << 1 | u8::from(heard)) & 7;
-            if h.count_ones() >= 2 {
-                return Ok(db);
+    fn track(
+        &mut self,
+        s: &Session,
+        plan: &[Task],
+        done: usize,
+        answers: &mut Vec<bool>,
+        mut cursor: usize,
+    ) -> Result<(i32, Option<bool>)> {
+        let t = plan[done];
+        let mut phase = None;
+        let mut ask = |db, silent, practice| {
+            // Replay the deterministic model silently up to the edited answer.
+            if let Some(&heard) = answers.get(cursor) {
+                cursor += 1;
+                return Ok(heard);
             }
+            if phase != Some(practice) {
+                self.keys.show(Update::Track {
+                    task: t,
+                    done,
+                    total: plan.len(),
+                    practice,
+                })?;
+                phase = Some(practice);
+            }
+            let heard = self.present(t, db, silent)?;
+            answers.push(heard);
+            cursor += 1;
+            Ok(heard)
+        };
+        let ear = &s.ears[t.ear];
+        let mut start = ear
+            .get(&1000)
+            .map_or(START, |db| (db - 5).clamp(START, -65));
+        if ear.is_empty() {
+            let mut db = PRACTICE;
+            while !ask(db, false, true)? {
+                db += 5;
+            }
+            start = if db == PRACTICE { START } else { db - 10 };
         }
-        db += if heard { -10 } else { 5 };
-        ascending = !heard;
+        let catch = s.catch_before(plan, done);
+        let mut caught = None;
+        let mut count = 0;
+        let db = crate::bayes::measure(ear, t.hz, start, |level| {
+            count += 1;
+            if catch == Some(count) {
+                caught = Some(ask(level, true, false)?);
+            }
+            ask(level, false, false)
+        })?;
+        Ok((db, caught))
     }
-    Err(Error::Inconsistent)
 }
 
 // One 500 ms pulse per presentation. No allocation per frame. Native-endian f32.

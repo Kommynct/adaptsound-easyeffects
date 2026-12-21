@@ -21,19 +21,18 @@ use std::{
 };
 use tester::{EAR, Test};
 
-const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--bayesian] [--strict-headroom] [--no-limiter] [--debug]
+const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--strict-headroom] [--no-limiter] [--debug]
 run (default)   test, write an output preset and load it once
-test            test and save only
+test            run the Bayesian test and save only
 generate        use the last complete test and write a preset
 load            load the saved profile's preset once
 check           verify the route with digital silence and unchanged volume
 --resume        continue the saved test from the last completed frequency
---bayesian      experimental Bayesian run/test, retained on resume (default Hughson-Westlake)
 --strict-headroom   apply the impulse L1 bound instead of the sine peak
 --no-limiter    omit the post-EQ limiter
 --debug         show command diagnostics
 Space = heard, N = not heard, no key = repeat at the same level.
-p / q / Esc / Ctrl-C = save and pause.
+U / Backspace = undo one answer, P / q / Esc / Ctrl-C = save and pause.
 Exit codes
 0 success   2 usage/input   3 missing EasyEffects   4 schema unknown
 5 audio/terminal   6 level limit   7 inconsistent responses   8 state
@@ -52,6 +51,7 @@ enum Error {
     Load(PathBuf),
     Dsp,
     Pause,
+    Undo,
     Internal,
 }
 type Result<T> = std::result::Result<T, Error>;
@@ -78,7 +78,7 @@ impl Error {
             ),
             Self::Dsp => (11, "headroom cannot be bounded within EQ range".into()),
             Self::Pause => (12, "paused, use --resume to continue".into()),
-            Self::Internal => (13, "internal error".into()),
+            Self::Undo | Self::Internal => (13, "internal error".into()),
         }
     }
 }
@@ -153,14 +153,6 @@ fn ask(label: &str, default: &str) -> Result<String> {
     }
     .to_owned())
 }
-#[derive(Debug, Default, PartialEq)]
-enum EarOrder {
-    Blocked,
-    Alternating,
-    #[default]
-    Varied,
-}
-
 #[derive(Debug, Default)]
 struct Session {
     name: String,
@@ -168,8 +160,7 @@ struct Session {
     cap: f64,
     kind: String,
     first: usize,
-    ear_order: EarOrder,
-    bayesian: bool,
+    version: u64,
     ears: [BTreeMap<u32, i32>; 2],
     repeat: [Option<i32>; 2],
     catches: u32,
@@ -200,6 +191,7 @@ impl Session {
         }
         Ok(Self {
             name,
+            version: 6,
             cut: mode == "boost+cut",
             cap,
             kind,
@@ -224,12 +216,7 @@ impl Session {
                 results.push(json!([t.ear, t.hz, t.retest, v]));
             }
         }
-        let version = match self.ear_order {
-            EarOrder::Blocked => 1,
-            EarOrder::Alternating => 2 + u8::from(self.bayesian),
-            EarOrder::Varied => 4 + u8::from(self.bayesian),
-        };
-        json!({"version":version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
+        json!({"version":self.version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
             "cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
             "catches":self.catches,"false-alarms":self.false_alarms})
     }
@@ -242,14 +229,10 @@ impl Session {
             v["first"].as_str()?,
         )
         .ok()?;
-        let version = v["version"].as_u64()?;
-        s.ear_order = match version {
-            1 => EarOrder::Blocked,
-            2 | 3 => EarOrder::Alternating,
-            4 | 5 => EarOrder::Varied,
-            _ => return None,
-        };
-        s.bayesian = matches!(version, 3 | 5);
+        s.version = v["version"].as_u64()?;
+        if !(1..=6).contains(&s.version) {
+            return None;
+        }
         for row in v["results"].as_array()? {
             let t = s.next()?;
             let db = i32::try_from(row[3].as_i64()?).ok()?;
@@ -275,8 +258,10 @@ impl Session {
         }
     }
     fn report(&self, bands: &[dsp::Band], h: &dsp::Headroom, strict: bool) {
-        if self.bayesian {
-            println!("Bayesian hybrid • experimental");
+        if self.version == 6 {
+            println!("Bayesian test");
+        } else {
+            println!("Legacy session • version {}", self.version);
         }
         println!(
             "{} • {} • half-gain • {} • cap {} dB",
@@ -346,7 +331,7 @@ fn retest_flag(difference: u32) -> bool {
 
 fn run() -> Result<()> {
     let (mut sub, mut resume, mut strict, mut skip) = (None, false, false, false);
-    let mut bayesian = false;
+    let mut explicit_bayesian = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -354,7 +339,7 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             "--debug" => DEBUG.store(true, Ordering::Relaxed),
-            "--bayesian" => bayesian = true,
+            "--bayesian" => explicit_bayesian = true, // compatibility with older commands
             "--resume" => resume = true,
             "--strict-headroom" => strict = true,
             "--no-limiter" => skip = true,
@@ -367,7 +352,7 @@ fn run() -> Result<()> {
     if resume && !testing {
         return Err(Error::Input("--resume requires run or test"));
     }
-    if bayesian && !testing {
+    if explicit_bayesian && !testing {
         return Err(Error::Input("--bayesian requires run or test"));
     }
     if sub == "check" {
@@ -378,17 +363,12 @@ fn run() -> Result<()> {
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
     let file = dir.join("session.json");
     let mut s = if testing && !resume {
-        let mut session = Session::prompt(ask)?;
-        session.bayesian = bayesian;
-        session
+        Session::prompt(ask)?
     } else {
         let v = serde_json::from_slice(&fs::read(&file).map_err(|_| Error::State)?)
             .map_err(|_| Error::State)?;
         Session::decode(&v).ok_or(Error::State)?
     };
-    if bayesian && !s.bayesian {
-        return Err(Error::Input("cannot change method on resume"));
-    }
     let ee = preset::detect(skip)?;
     let path = ee.dir.join(format!("{}.json", s.name));
     if !testing && s.next().is_some() {
@@ -399,12 +379,17 @@ fn run() -> Result<()> {
     }
     let mut sink = audio::Sink::detect()?;
     if testing && s.next().is_some() {
-        if s.bayesian {
-            println!("Experimental Bayesian hybrid • accuracy on headphones unverified");
+        println!("Bayesian test • accuracy on headphones unverified");
+        if s.version < 6 {
+            println!(
+                "Keeping saved readings and schedule. Remaining measurements use Bayesian testing."
+            );
         }
         // UNVERIFIED on physical hardware. This is a pacing estimate, not a timeout.
         println!("Estimate 2–4 minutes with prompt answers. Pause with p, q, Esc or Ctrl-C.");
-        println!("Tap Space for heard or N for not heard. Wait to repeat at the same level.");
+        println!(
+            "Tap Space for heard or N for not heard. Wait to repeat. U or Backspace undoes the last answer."
+        );
         println!(
             "WARNING • 100% device volume before each tone. Stop other audio and notifications.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
         );

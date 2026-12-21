@@ -72,17 +72,8 @@ fn simulate(mut s: Session) -> Session {
     })
     .unwrap();
     assert_eq!(player.calls, volume.calls);
-    if s.bayesian {
+    if s.version == 6 {
         assert_eq!(player.calls, 113);
-    } else {
-        assert_eq!(
-            player.calls,
-            if s.ear_order == EarOrder::Blocked {
-                135
-            } else {
-                134
-            }
-        );
     }
     assert!(volume.paused);
     println!(
@@ -129,55 +120,6 @@ fn pause_restores_volume() {
     .run(&mut s, |_| panic!());
     assert!(matches!(result, Err(Error::Pause)));
     assert!(vol.paused && s.ears[0].is_empty());
-}
-#[test]
-fn starting_levels_use_only_same_ear_neighbors_and_respect_bounds() {
-    let mut s = session();
-    let start = |s: &Session, hz| {
-        s.start(Task {
-            ear: 0,
-            hz,
-            retest: hz == 1000,
-        })
-    };
-    s.ears[1].insert(750, -40);
-    assert_eq!(start(&s, 750), START);
-    s.ears[0].insert(1000, -75);
-    assert_eq!(start(&s, 500), -80);
-    assert_eq!(start(&s, 2000), -80);
-    s.ears[0].extend([(500, -90), (2000, -40)]);
-    assert_eq!(start(&s, 250), START);
-    assert_eq!(start(&s, 3000), -65);
-    assert_eq!(start(&s, 1000), -80);
-    s.ears[0].insert(1000, -60);
-    // Log spacing puts 750 Hz 58.5% of the way from 500 to 1000 Hz.
-    // The prediction rounds from -72.45 to -70 before stepping down.
-    assert_eq!(start(&s, 750), -75);
-}
-#[test]
-fn staircase_ignores_descending_and_counts_misses() {
-    let mut trials = vec![];
-    // Start with a descending hit at -65, then hit/miss/hit on ascent.
-    let got = threshold(-65, |db| {
-        trials.push(db);
-        Ok(db >= -65 && trials.len() != 7)
-    })
-    .unwrap();
-    assert_eq!(got, -65);
-    assert_eq!(trials, [-65, -75, -70, -65, -75, -70, -65, -60, -70, -65]);
-}
-#[test]
-fn level_limits_are_exclusive() {
-    let mut hi = START;
-    assert!(matches!(
-        threshold(START, |v| {
-            hi = v;
-            Ok(false)
-        }),
-        Err(Error::Limit)
-    ));
-    assert_eq!(hi, CEILING - 5);
-    assert!(matches!(threshold(START, |_| Ok(true)), Err(Error::Limit)));
 }
 #[test]
 fn channels_and_envelope() {
@@ -342,34 +284,37 @@ fn invalid_state() {
     v["results"] = json!([]);
     assert!(Session::decode(&v).is_none());
     let mut v = session().value();
-    v["version"] = json!(6);
+    v["version"] = json!(7);
     assert!(Session::decode(&v).is_none());
 }
 
 #[test]
 fn legacy_sessions_keep_the_original_order_and_match_simulated_thresholds() {
     let mut v = session().value();
-    v["version"] = json!(1);
-    let old = Session::decode(&v).unwrap();
-    assert_eq!(old.plan()[1].hz, 2000);
-    let old = simulate(old);
     let new = simulate(session());
-    assert_eq!(old.ears, new.ears);
-    assert_eq!(old.repeat, new.repeat);
-    assert_eq!(old.catches, new.catches);
+    for version in 1..=5 {
+        v["version"] = json!(version);
+        let old = Session::decode(&v).unwrap();
+        if version == 1 {
+            assert_eq!(old.plan()[1].hz, 2000);
+        }
+        let old = simulate(old);
+        assert_eq!(old.ears, new.ears);
+        assert_eq!(old.repeat, new.repeat);
+        assert_eq!(old.catches, new.catches);
+    }
 }
 
 #[test]
 fn varied_leads_follow_answers_and_preserve_each_ears_sequence() {
-    for bayesian in [false, true] {
+    for (version, alternating) in [(4, 2), (6, 3)] {
         for first in [0, 1] {
             let mut s = session();
             s.first = first;
-            s.bayesian = bayesian;
+            s.version = version;
             let mut fixed = session();
             fixed.first = first;
-            fixed.bayesian = bayesian;
-            fixed.ear_order = EarOrder::Alternating;
+            fixed.version = alternating;
             let mut tasks = Vec::new();
             while let Some(t) = s.next() {
                 let saved = s.value();
@@ -409,7 +354,7 @@ fn varied_leads_follow_answers_and_preserve_each_ears_sequence() {
                 );
             }
             println!(
-                "Bayesian {bayesian}, first {first}: {}",
+                "Schedule {version}, first {first}: {}",
                 tasks
                     .iter()
                     .map(|t| if t.ear == 0 { 'L' } else { 'R' })
@@ -434,6 +379,7 @@ fn prior_thresholds_change_which_ear_leads_even_with_identical_frequencies() {
 #[test]
 fn answers_control_each_ears_route_and_catches_across_resume() {
     let mut s = session();
+    s.version = 4;
     s.first = 1;
     let mut catches = Vec::new();
     for done in 0..18 {
@@ -451,7 +397,7 @@ fn answers_control_each_ears_route_and_catches_across_resume() {
         assert_eq!(s.next(), Some(t));
         assert_eq!(s.catch_before(&s.plan(), done), catch);
         if let Some(trial) = catch {
-            assert!((2..=5).contains(&trial));
+            assert!((2..=3).contains(&trial));
             assert_eq!(done / 4, catches.len());
             catches.push((done % 4, trial));
         }
@@ -549,7 +495,7 @@ fn atomic_state_replacement_is_private() {
 }
 
 #[test]
-fn unanswered_trials_replay_without_advancing_the_staircase() {
+fn unanswered_trials_replay_without_advancing_the_search() {
     #[derive(Default)]
     struct Repeat {
         previous: Option<Trial>,
@@ -616,22 +562,116 @@ fn clearer_practice_does_not_replace_threshold_search() {
     }
 }
 
-#[test]
-fn bayesian_report() {
-    let mut s = Session::prompt(|_, default| Ok(default.into())).unwrap();
-    s.bayesian = true;
-    let s = simulate(s);
-    let old = simulate(Session::prompt(|_, default| Ok(default.into())).unwrap());
-    assert_eq!(s.ears, old.ears);
-    assert_eq!(s.repeat, old.repeat);
-    assert_eq!(s.catches, old.catches);
-    assert!(Session::decode(&s.value()).unwrap().bayesian);
-    let b = bands(&s);
-    for (a, b) in b.iter().zip(bands(&old)) {
-        assert_eq!(a.gain, b.gain);
-    }
-    s.report(&b, &analyze(&b, 48000, false).unwrap(), false);
-}
-
 #[path = "compare.rs"]
 mod compare;
+
+#[test]
+fn undo_reasks_each_answer_and_rewinds_saved_tracks() {
+    // Capture a clean run, then undo every answer once, including the last.
+    #[derive(Default)]
+    struct Script {
+        trials: Vec<(Task, i32, bool)>,
+        replay: bool,
+        step: usize,
+    }
+    impl Player for Script {
+        fn play(&mut self, t: Trial, _: &mut dyn Console) -> Result<Option<bool>> {
+            let trial = (t.task, t.db, t.silent);
+            let answer = !t.silent && t.db >= listener(t.task);
+            if !self.replay {
+                self.trials.push(trial);
+                return Ok(Some(answer));
+            }
+            // Undo with no history first, then answer / undo / correct.
+            // The final undo is handled by finish() instead of play().
+            let step = self.step;
+            self.step += 1;
+            if step == 0 || (step % 3 == 2 && step / 3 + 1 < self.trials.len()) {
+                return Err(Error::Undo);
+            }
+            assert_eq!(trial, self.trials[(step - 1) / 3]);
+            // Supply a wrong answer on practice and catches before correcting it.
+            let wrong = step % 3 == 1 && (step == 1 || t.silent);
+            Ok(Some(answer ^ wrong))
+        }
+    }
+    struct LastAnswer(bool);
+    impl Console for LastAnswer {
+        fn poll(&mut self) -> Result<Option<bool>> {
+            Ok(None)
+        }
+        fn finish(&mut self) -> Result<()> {
+            if std::mem::take(&mut self.0) {
+                Err(Error::Undo)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let mut script = Script::default();
+    let mut expected = vec![session().value()];
+    for replay in [false, true] {
+        script.replay = replay;
+        let mut s = session();
+        let mut last = LastAnswer(replay);
+        let mut rewinds = 0;
+        let mut previous = 0;
+        Test {
+            player: &mut script,
+            keys: &mut last,
+            volume: &mut Mock::default(),
+            random: File::open("/dev/zero").unwrap(),
+        }
+        .run(&mut s, |s| {
+            let checkpoint = s.value();
+            let n = checkpoint["results"].as_array().unwrap().len();
+            if replay {
+                assert_eq!(Session::decode(&checkpoint).unwrap().value(), checkpoint);
+                assert_eq!(checkpoint, expected[n]);
+                rewinds += usize::from(previous > n);
+            } else {
+                expected.push(checkpoint);
+            }
+            previous = n;
+            Ok(())
+        })
+        .unwrap();
+        if replay {
+            assert!(!last.0);
+            assert_eq!(rewinds, expected.len() - 2);
+            assert_eq!(s.value(), *expected.last().unwrap());
+            assert_eq!(script.step, script.trials.len() * 3);
+        }
+    }
+}
+
+#[test]
+fn repeated_undo_stops_at_resume_boundary() {
+    struct Edit(usize);
+    impl Player for Edit {
+        fn play(&mut self, t: Trial, _: &mut dyn Console) -> Result<Option<bool>> {
+            self.0 += 1;
+            match self.0 {
+                1 => Ok(Some(true)),
+                2 => Ok(Some(false)),
+                3..=5 => Err(Error::Undo),
+                _ => {
+                    assert_eq!((t.task.ear, t.db), (1, PRACTICE));
+                    Err(Error::Pause)
+                }
+            }
+        }
+    }
+    let mut s = session();
+    s.record(s.next().unwrap(), -75);
+    let checkpoint = s.value();
+    let result = Test {
+        player: &mut Edit(0),
+        keys: &mut Mock::default(),
+        volume: &mut Mock::default(),
+        random: File::open("/dev/zero").unwrap(),
+    }
+    .run(&mut s, |_| panic!("cannot change a prior session"));
+    assert!(matches!(result, Err(Error::Pause)));
+    assert_eq!(checkpoint, s.value());
+}

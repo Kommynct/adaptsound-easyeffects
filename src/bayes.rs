@@ -1,8 +1,8 @@
-// Experimental hybrid. UNVERIFIED with human listeners. Kernel scales, likelihood,
+// Bayesian threshold search. UNVERIFIED with human listeners. Kernel scales, likelihood,
 // stopping rules and bounds on search effort are engineering choices (README).
 use crate::{
     Result,
-    tester::{CEILING, FLOOR, PRACTICE, START, threshold},
+    tester::{CEILING, FLOOR, PRACTICE, START},
 };
 use std::{array::from_fn, collections::BTreeMap, sync::LazyLock};
 
@@ -118,6 +118,8 @@ pub fn order(ear: &BTreeMap<u32, i32>) -> [u32; 8] {
     order.map(|i| HZ[i])
 }
 
+pub const MAX_PROBES: usize = 40;
+
 pub fn measure(
     ear: &BTreeMap<u32, i32>,
     hz: u32,
@@ -149,7 +151,7 @@ pub fn measure(
     } else {
         best(&weights, START, -65).1
     };
-    for _ in 1..=12 {
+    for attempt in 1..=MAX_PROBES {
         let db = level(i);
         let heard = trial(db)?;
         if (db == CEILING - 5 && !heard) || (db == FLOOR && heard) {
@@ -194,10 +196,19 @@ pub fn measure(
                 return Ok(level(mode));
             }
         }
+        // If the information score keeps revisiting a disputed level, probe
+        // the missing side of the bracket without discarding earlier evidence.
+        if attempt >= 12 && mode > 0 {
+            if seen[mode][1] <= seen[mode][0] {
+                next = mode;
+            } else if seen[mode - 1][0] <= seen[mode - 1][1] {
+                next = mode - 1;
+            }
+        }
         i = next.clamp(i.saturating_sub(2), i + 1);
     }
     // Do not accept an unconfirmed model prediction.
-    threshold(level(i), trial)
+    Err(crate::Error::Inconsistent)
 }
 
 #[cfg(test)]
@@ -238,6 +249,19 @@ mod tests {
             assert_eq!(got, actual);
             assert!(probes.contains(&actual) && probes.contains(&(actual - 5)));
         }
+    }
+
+    #[test]
+    fn long_search_retains_the_first_twelve_answers() {
+        let mut probes = Vec::new();
+        let db = measure(&BTreeMap::new(), 1000, START, |db| {
+            probes.push(db);
+            Ok(db >= -40)
+        })
+        .unwrap();
+        assert_eq!(db, -40);
+        // The two misses below the candidate still count after probe 12.
+        assert_eq!(&probes[10..], &[-45, -45, -40, -40]);
     }
 
     #[test]
