@@ -19,6 +19,7 @@ nix run . -- run
 cargo build --release --locked
 ./target/release/adaptsound --help
 ./target/release/adaptsound test
+./target/release/adaptsound test --bayesian
 ./target/release/adaptsound test --resume
 ./target/release/adaptsound generate --strict-headroom
 ./target/release/adaptsound load
@@ -34,17 +35,21 @@ cargo build --release --locked
 
 If the default output is asleep, `adaptsound` sends digital silence through EasyEffects and waits up to two seconds for PipeWire to report the negotiated stereo rate. This can happen during startup or preset generation. The probe leaves the volume alone. If negotiation still fails, check that EasyEffects is running and routed to the selected headphones, then run `adaptsound check`. You can leave other audio stopped.
 
+For a shorter experimental test, add [`--bayesian`](#experimental-bayesian-mode) to `test` or `run`.
+
 Enter a name, mode, gain cap, headphone type and better ear. Press Enter for left if unsure. Type `start` at the warning. During practice, tap **Space** once the sound is clear, or **N** to go up a step. During measurement, tap **Space** even for a faint tone, or **N** if you heard nothing. No Enter is needed. The terminal acknowledges each answer immediately in a fixed status row. If unsure, wait. The same ear, frequency and level repeat until you answer, including during practice. You can answer between repeats. Silent catch trials also wait for an answer.
 
 In xterm-compatible terminals the test uses a temporary panel. Ear, frequency, progress, time estimate and keys stay in place. The tone number advances only for a new question. Replaying a tone leaves the panel unchanged. Set `NO_COLOR=1` for plain styling. The layout adapts at the start of each frequency and uses a single-line fallback for small or basic terminals.
 
-Use `p`, `q`, Escape or Ctrl-C to pause. Resume with `run --resume` or `test --resume`. The current frequency restarts with the same schedule. Sessions saved by older builds (state version 1) keep their original ear, frequency and catch order. New tests use version 2. A new test replaces the previous session once the silent check passes. The normal exit path, including a pause or a measurement failure, restores the initial volume at the precision reported by wpctl. A forced kill, device loss or external signal can prevent restoration. Check volume before resuming other audio.
+Use `p`, `q`, Escape or Ctrl-C to pause. Resume with `run --resume` or `test --resume`. The current frequency restarts with the same schedule. Sessions saved by older builds (state version 1) keep their original ear, frequency and catch order. The default test uses state version 2. Bayesian tests use version 3. Resume either with `--resume`. The saved method is retained. A new test replaces the previous session once the silent check passes. The normal exit path, including a pause or a measurement failure, restores the initial volume at the precision reported by wpctl. A forced kill, device loss or external signal can prevent restoration. Check volume before resuming other audio.
 
 `--strict-headroom` selects the impulse bound. `--no-limiter` omits the limiter. Specify these again when generating from state. `--debug` enables command diagnostics. Budget about 2–4 minutes if answering promptly. Waiting for repeats adds time. The 15-minute goal is flexible. No deadline forces an incomplete result.
 
 State is a single private file at `$XDG_STATE_HOME/adaptsound/session.json`, defaulting to `~/.local/state/adaptsound/session.json`. Checkpoints follow each completed threshold. Writes use a temporary file in the destination directory, mode 0600, file sync, rename and directory sync. Keep the session private. It contains the chosen name and listening results.
 
 ## Measurement
+
+### Default method
 
 The modified Hughson–Westlake staircase follows the abbreviated ascending rule in [ISO 8253-1:2010 §6.2](https://standards.iteh.ai/catalog/standards/cen/b5d6089a-99c2-4a78-9086-be7da495e999/en-iso-8253-1-2010) and [ASHA, Threshold Measurement Procedure](https://www.asha.org/policy/GL2005-00014/). The [BSA 2018 procedure, lines 162–184](https://www.thebsa.org.uk/wp-content/uploads/2024/01/Recommended-Procedure-Pure-Tone-Audiometry-2018.pdf) also specifies the step sizes and allows a wider response series. These references describe controlled audiometry. The following adaptations suit a self-administered test.
 
@@ -62,6 +67,19 @@ The modified Hughson–Westlake staircase follows the abbreviated ascending rule
 | Baseline | 250, 500, 1000, 2000, 4000, 8000 | Both ears, including the final 1000 Hz check |
 | Extension | 3000, 6000 | Both ears every time, covering the two upper octaves |
 | Extension | 375, 750, 1500 | The corresponding octave endpoints differ by ≥20 dB in either ear |
+
+### Experimental Bayesian mode
+
+Use `adaptsound test --bayesian` for a preview or `adaptsound run --bayesian` for the full workflow. The default remains modified Hughson–Westlake. Both modes use the same practice, alternating ears, explicit answers, required frequencies, extension triggers, final 1 kHz retests, level limits and EQ. Bayesian mode changes how the program picks a frequency, selects levels and decides when to stop. It moves silent checks to before trial two or three so even a short measurement includes its scheduled catch.
+
+The [paired simulation](SIMULATION.md) found about 17% fewer presentations on average. Inconsistent listeners had slightly more large errors. Real accuracy, completion time and the model settings below are **unverified on people**. These settings are project choices tested in simulation. The model's probability estimates describe its assumptions and do not establish real-world confidence.
+
+1. Start at 1 kHz in each ear. For each ear independently, fit a Gaussian process to completed thresholds using [Gaussian conditioning, equations 2.23–2.24](https://gaussianprocess.org/gpml/chapters/RW2.pdf#page=10). The prior mean is −75 dBFS. For a distance x in octaves, the covariance in dB² is `144 + 100 exp(−x² / 2)`, plus 49 on the diagonal. The shared offset and smooth term let nearby frequencies inform one another. The diagonal term allows local deviations. Treat a completed reading as an observation with noise variance 9 dB². The original 1 kHz threshold seeds the retest's starting level only. The retest uses a fresh prior.
+2. At each frequency, assign probabilities to the 17 possible first audible levels from −120 through −40 dBFS in 5 dB steps. Mix 90% normalized Gaussian weights with 10% uniform mass to allow unexpected sharp changes. For tone level L and hypothesized first audible level T, use `P(heard) = 0.025 + 0.95 / (1 + exp(−(L − T + 2.5) / 1.5))`. The transition is halfway between adjacent steps and allows occasional mistakes. Each actual answer multiplies the weights by this probability or its complement, followed by normalization.
+3. Choose the remaining regular frequency and starting level with the largest expected information gain, restricted to −90 through −65 dBFS after the initial track. The score is the entropy of the predicted answer minus the probability-weighted mean entropy given each hypothesis. Finish that frequency before switching ears. After each answer, choose the next level by the same score, subject to confirmation checks, at most 5 dB louder or 10 dB quieter. Triggered extensions and final retests retain their positions.
+4. The most probable step must have more hits than misses, and the next quieter step more misses than hits. Require at least two misses on that quieter step. Require two hits at the candidate for 1 kHz, conflicting answers, a measured range of at least 20 dB in that ear or a prediction error over 5 dB. Otherwise one hit suffices. With conflicting answers at 1 kHz or at a deviation of at least 15 dB, require three hits and three misses at the respective steps. Require at least 95% of the modeled probability within one step of the candidate. After 12 inconclusive probes switch to a fresh conventional staircase at the next proposed level. A miss at the upper boundary or a hit at the lower boundary aborts the Bayesian search.
+
+This hybrid uses [active audiometry research](https://pmc.ncbi.nlm.nih.gov/articles/PMC4709018/) and the [expected entropy reduction criterion](https://www.frontiersin.org/journals/digital-health/articles/10.3389/fdgth.2021.723348/full). It uses a Gaussian model between frequencies and a discrete Bayesian update within each frequency. The published validation results apply to the studies' own methods and equipment.
 
 ### Asymmetry
 

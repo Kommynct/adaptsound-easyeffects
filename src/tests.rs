@@ -72,7 +72,11 @@ fn simulate(mut s: Session) -> Session {
     })
     .unwrap();
     assert_eq!(player.calls, volume.calls);
-    assert_eq!(player.calls, if s.legacy_order { 135 } else { 134 });
+    if s.bayesian {
+        assert_eq!(player.calls, 113);
+    } else {
+        assert_eq!(player.calls, if s.legacy_order { 135 } else { 134 });
+    }
     assert!(volume.paused);
     println!(
         "{} presentations including practice and catches",
@@ -331,7 +335,7 @@ fn invalid_state() {
     v["results"] = json!([]);
     assert!(Session::decode(&v).is_none());
     let mut v = session().value();
-    v["version"] = json!(3);
+    v["version"] = json!(4);
     assert!(Session::decode(&v).is_none());
 }
 
@@ -529,3 +533,23 @@ fn clearer_practice_does_not_replace_threshold_search() {
         assert_eq!(s.ears[0][&1000], level);
     }
 }
+
+#[test]
+fn bayesian_report() {
+    let mut s = Session::prompt(|_, default| Ok(default.into())).unwrap();
+    s.bayesian = true;
+    let s = simulate(s);
+    let old = simulate(Session::prompt(|_, default| Ok(default.into())).unwrap());
+    assert_eq!(s.ears, old.ears);
+    assert_eq!(s.repeat, old.repeat);
+    assert_eq!(s.catches, old.catches);
+    assert!(Session::decode(&s.value()).unwrap().bayesian);
+    let b = bands(&s);
+    for (a, b) in b.iter().zip(bands(&old)) {
+        assert_eq!(a.gain, b.gain);
+    }
+    s.report(&b, &analyze(&b, 48000, false).unwrap(), false);
+}
+
+#[path = "compare.rs"]
+mod compare;

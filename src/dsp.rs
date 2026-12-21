@@ -29,7 +29,7 @@ const TF: [(u32, f64); 16] = [
     (6300, 6.0),
     (8000, 12.6),
 ];
-fn shape(hz: u32) -> f64 {
+pub(super) fn shape(hz: u32) -> f64 {
     let i = TF.partition_point(|&(f, _)| f < hz).max(1);
     let (a, x) = TF[i - 1];
     let (b, y) = TF[i];

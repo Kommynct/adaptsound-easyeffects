@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod audio;
+mod bayes;
 mod dsp;
 mod panel;
 mod preset;
@@ -20,13 +21,14 @@ use std::{
 };
 use tester::{EAR, Test};
 
-const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--strict-headroom] [--no-limiter] [--debug]
+const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--bayesian] [--strict-headroom] [--no-limiter] [--debug]
 run (default)   test, write an output preset and load it once
 test            test and save only
 generate        use the last complete test and write a preset
 load            load the saved profile's preset once
 check           verify the route with digital silence and unchanged volume
 --resume        continue the saved test from the last completed frequency
+--bayesian      experimental Bayesian run/test, retained on resume (default Hughson-Westlake)
 --strict-headroom   apply the impulse L1 bound instead of the sine peak
 --no-limiter    omit the post-EQ limiter
 --debug         show command diagnostics
@@ -159,6 +161,7 @@ struct Session {
     kind: String,
     first: usize,
     legacy_order: bool,
+    bayesian: bool,
     ears: [BTreeMap<u32, i32>; 2],
     repeat: [Option<i32>; 2],
     catches: u32,
@@ -213,7 +216,14 @@ impl Session {
                 results.push(json!([t.ear, t.hz, t.retest, v]));
             }
         }
-        json!({"version":if self.legacy_order{1}else{2},"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
+        let version = if self.bayesian {
+            3
+        } else if self.legacy_order {
+            1
+        } else {
+            2
+        };
+        json!({"version":version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
             "cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
             "catches":self.catches,"false-alarms":self.false_alarms})
     }
@@ -226,9 +236,10 @@ impl Session {
             v["first"].as_str()?,
         )
         .ok()?;
-        s.legacy_order = match v["version"].as_u64()? {
-            1 => true,
-            2 => false,
+        match v["version"].as_u64()? {
+            1 => s.legacy_order = true,
+            2 => (),
+            3 => s.bayesian = true,
             _ => return None,
         };
         for row in v["results"].as_array()? {
@@ -256,6 +267,9 @@ impl Session {
         }
     }
     fn report(&self, bands: &[dsp::Band], h: &dsp::Headroom, strict: bool) {
+        if self.bayesian {
+            println!("Bayesian hybrid • experimental");
+        }
         println!(
             "{} • {} • half-gain • {} • cap {} dB",
             self.name,
@@ -324,6 +338,7 @@ fn retest_flag(difference: u32) -> bool {
 
 fn run() -> Result<()> {
     let (mut sub, mut resume, mut strict, mut skip) = (None, false, false, false);
+    let mut bayesian = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -331,6 +346,7 @@ fn run() -> Result<()> {
                 return Ok(());
             }
             "--debug" => DEBUG.store(true, Ordering::Relaxed),
+            "--bayesian" => bayesian = true,
             "--resume" => resume = true,
             "--strict-headroom" => strict = true,
             "--no-limiter" => skip = true,
@@ -343,6 +359,9 @@ fn run() -> Result<()> {
     if resume && !testing {
         return Err(Error::Input("--resume requires run or test"));
     }
+    if bayesian && !testing {
+        return Err(Error::Input("--bayesian requires run or test"));
+    }
     if sub == "check" {
         let ee = preset::detect(skip)?;
         let sink = audio::Sink::detect()?;
@@ -351,12 +370,17 @@ fn run() -> Result<()> {
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
     let file = dir.join("session.json");
     let mut s = if testing && !resume {
-        Session::prompt(ask)?
+        let mut session = Session::prompt(ask)?;
+        session.bayesian = bayesian;
+        session
     } else {
         let v = serde_json::from_slice(&fs::read(&file).map_err(|_| Error::State)?)
             .map_err(|_| Error::State)?;
         Session::decode(&v).ok_or(Error::State)?
     };
+    if bayesian && !s.bayesian {
+        return Err(Error::Input("cannot change method on resume"));
+    }
     let ee = preset::detect(skip)?;
     let path = ee.dir.join(format!("{}.json", s.name));
     if !testing && s.next().is_some() {
@@ -367,6 +391,9 @@ fn run() -> Result<()> {
     }
     let mut sink = audio::Sink::detect()?;
     if testing && s.next().is_some() {
+        if s.bayesian {
+            println!("Experimental Bayesian hybrid • accuracy on headphones unverified");
+        }
         // UNVERIFIED on physical hardware. This is a pacing estimate, not a timeout.
         println!("Estimate 2–4 minutes with prompt answers. Pause with p, q, Esc or Ctrl-C.");
         println!("Tap Space for heard or N for not heard. Wait to repeat at the same level.");

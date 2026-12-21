@@ -25,6 +25,9 @@ pub struct Task {
 impl Session {
     fn order(&self, ear: usize) -> [u32; 8] {
         let levels = &self.ears[ear];
+        if self.bayesian {
+            return crate::bayes::order(levels);
+        }
         // Decide only from earlier rounds so the completed prefix stays stable.
         // On a gentle slope, bracket the intermediate point before measuring it.
         let pair = |a, b, mid, end| {
@@ -100,7 +103,8 @@ impl Session {
         } else {
             (steps(base - 1)? + group) % 4
         };
-        (done - base == slot).then_some(2 + (steps(done - 1)? + group) % 4)
+        let positions = if self.bayesian { 2 } else { 4 };
+        (done - base == slot).then_some(2 + (steps(done - 1)? + group) % positions)
     }
     pub(super) fn level(&self, t: Task) -> Option<i32> {
         if t.retest {
@@ -247,7 +251,7 @@ impl Test<'_> {
             self.keys.show(track(false))?;
             let catch = s.catch_before(&plan, done);
             let mut count = 0;
-            let db = threshold(start, |level| {
+            let trial = |level| {
                 count += 1;
                 if catch == Some(count) {
                     let heard = self.present(t, level, true)?;
@@ -255,7 +259,12 @@ impl Test<'_> {
                     s.false_alarms += u32::from(heard);
                 }
                 self.present(t, level, false)
-            })?;
+            };
+            let db = if s.bayesian {
+                crate::bayes::measure(&s.ears[t.ear], t.hz, start, trial)?
+            } else {
+                threshold(start, trial)?
+            };
             s.record(t, db);
             save(s)?;
         }
