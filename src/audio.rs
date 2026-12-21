@@ -39,6 +39,94 @@ fn inspect(name: &str) -> Result<(String, String)> {
     Ok((id.into(), serial.into()))
 }
 
+fn playback() -> Command {
+    let mut cmd = Command::new("pw-cat");
+    cmd.args([
+        "--playback",
+        "--raw",
+        "--format",
+        "f32",
+        "--channels",
+        "2",
+        "--channel-map",
+        "FL,FR",
+        "--target",
+        "easyeffects_sink",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    cmd
+}
+
+fn negotiated_rate(info: &Value) -> Result<Option<u32>> {
+    // EnumFormat lists capabilities. Only Format describes the active stream.
+    let format = &info["params"]["Format"][0];
+    if format.is_null() {
+        return Ok(None);
+    }
+    if format["channels"] != 2 {
+        return Err(Error::Audio(
+            "select physical stereo headphones as system default",
+        ));
+    }
+    let rate = format["rate"]
+        .as_u64()
+        .filter(|r| (16001..=384000).contains(r))
+        .ok_or(Error::Audio("invalid negotiated sink rate"))?;
+    Ok(Some(rate as u32))
+}
+
+fn sink_format(graph: &Value, id: u32) -> Result<(String, Option<u32>)> {
+    // A numeric pw-dump filter can return several nodes.
+    let info = &graph
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|node| {
+                node["id"] == id && node["info"]["props"]["media.class"] == "Audio/Sink"
+            })
+        })
+        .ok_or(Error::Audio("default sink not found"))?["info"];
+    let name = info["props"]["node.name"]
+        .as_str()
+        .ok_or(Error::Audio("missing sink name"))?;
+    if name == "easyeffects_sink" {
+        return Err(Error::Audio(
+            "select physical stereo headphones as system default",
+        ));
+    }
+    Ok((name.to_owned(), negotiated_rate(info)?))
+}
+
+fn sink_info(id: &str) -> Result<(String, Option<u32>)> {
+    let dump =
+        command(Command::new("pw-dump").arg(id)).ok_or(Error::Audio("cannot query PipeWire"))?;
+    let graph: Value =
+        serde_json::from_str(&dump).map_err(|_| Error::Audio("invalid PipeWire graph"))?;
+    sink_format(
+        &graph,
+        id.parse().map_err(|_| Error::Audio("unknown sink id"))?,
+    )
+}
+
+fn wait_rate(id: &str, name: &str) -> Result<u32> {
+    let start = Instant::now();
+    loop {
+        let (current, rate) = sink_info(id)?;
+        if current != name {
+            return Err(Error::Audio("default sink changed"));
+        }
+        if let Some(rate) = rate {
+            return Ok(rate);
+        }
+        if start.elapsed() >= Duration::from_secs(2) {
+            return Err(Error::Audio(
+                "no negotiated sink rate after silence, check the EasyEffects output",
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub struct Sink {
     id: String,
     serial: String,
@@ -49,43 +137,34 @@ pub struct Sink {
 impl Sink {
     pub fn detect() -> Result<Self> {
         let (id, serial) = inspect(DEFAULT)?;
-        let dump =
-            command(&mut Command::new("pw-dump")).ok_or(Error::Audio("cannot query PipeWire"))?;
-        let graph: Value =
-            serde_json::from_str(&dump).map_err(|_| Error::Audio("invalid PipeWire graph"))?;
-        let info = &graph
-            .as_array()
-            .and_then(|a| {
-                a.iter().find(|v| {
-                    v["id"].as_u64() == id.parse().ok()
-                        && v["info"]["props"]["media.class"] == "Audio/Sink"
-                })
-            })
-            .ok_or(Error::Audio("default sink not found"))?["info"];
-        let name = info["props"]["node.name"]
-            .as_str()
-            .ok_or(Error::Audio("missing sink name"))?
-            .to_owned();
-        let format = &info["params"]["Format"][0];
-        let rate = format["rate"]
-            .as_u64()
-            .filter(|r| (16001..=384000).contains(r))
-            .ok_or(Error::Audio(
-                "no usable negotiated sink rate, wake the output and retry",
-            ))? as u32;
-        if format["channels"] != 2 || name == "easyeffects_sink" {
-            return Err(Error::Audio(
-                "select physical stereo headphones as system default",
-            ));
-        }
-        println!("Default stereo sink {name} • {rate} Hz");
-        Ok(Self {
+        let (name, rate) = sink_info(&id)?;
+        let rate = if let Some(rate) = rate {
+            rate
+        } else {
+            // Suspended sinks may expose no Format until a stream starts.
+            // pw-cat chooses the probe rate. Never use it for synthesis or EQ.
+            let zero =
+                File::open("/dev/zero").map_err(|_| Error::Audio("cannot open silence source"))?;
+            let mut probe = playback()
+                .arg("-")
+                .stdin(zero)
+                .spawn()
+                .map_err(|_| Error::Audio("cannot start silent pw-cat probe"))?;
+            let result = wait_rate(&id, &name);
+            let _ = probe.kill();
+            let _ = probe.wait();
+            result?
+        };
+        let sink = Self {
             id,
             serial,
             name,
             rate,
             original: None,
-        })
+        };
+        sink.check()?;
+        println!("Default stereo sink {} • {rate} Hz", sink.name);
+        Ok(sink)
     }
     fn check(&self) -> Result<()> {
         let (id, serial) = inspect(DEFAULT)?;
@@ -273,29 +352,17 @@ impl<'a> Pipe<'a> {
     pub fn new(sink: &Sink, effects: &'a dyn Effects) -> Result<Self> {
         let name = format!("adaptsound_{}", std::process::id());
         let rate = sink.rate;
-        let mut child = Command::new("pw-cat")
+        let mut child = playback()
             .args([
-                "--playback",
-                "--raw",
-                "--format",
-                "f32",
-                "--channels",
-                "2",
-                "--channel-map",
-                "FL,FR",
                 "--rate",
                 &rate.to_string(),
                 "--latency",
                 "10ms",
                 "--properties",
                 &format!("{{ node.name = \"{name}\" }}"),
-                "--target",
-                "easyeffects_sink",
                 "-",
             ])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
             .spawn()
             .map_err(|_| Error::Audio("cannot start pw-cat"))?;
         let stdin = child.stdin.take().ok_or(STALLED)?;
@@ -335,7 +402,7 @@ impl<'a> Pipe<'a> {
         }
         Ok(())
     }
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self, sink: &Sink) -> Result<()> {
         let start = Instant::now();
         while !self.linked()? {
             if start.elapsed() > Duration::from_secs(2) {
@@ -346,6 +413,12 @@ impl<'a> Pipe<'a> {
             thread::sleep(Duration::from_millis(20));
         }
         self.check_bypass()?;
+        sink.check()?;
+        if wait_rate(&sink.id, &sink.name)? != sink.rate {
+            return Err(Error::Audio(
+                "sink rate changed during setup, restart the test",
+            ));
+        }
         println!("Silent stereo route verified, no volume changes");
         Ok(())
     }
@@ -413,6 +486,26 @@ fn fade(buf: &mut [u8]) {
             *sample = (f32::from_ne_bytes(*sample) * gain).to_ne_bytes();
         }
     }
+}
+
+#[test]
+fn suspended_sink_requires_a_real_stereo_format() {
+    let mut graph = serde_json::json!([
+        {"id":29,"info":{"props":{"node.name":"Dummy-Driver"}}},
+        {"id":31,"info":{"props":{"node.name":"headphones","media.class":"Audio/Sink"},
+            "params":{"Format":[],"EnumFormat":[{"rate":48000,"channels":2}]}}}
+    ]);
+    assert_eq!(
+        sink_format(&graph, 31).unwrap(),
+        ("headphones".into(), None)
+    );
+    assert!(sink_format(&graph, 29).is_err());
+    graph[1]["info"]["params"]["Format"] = serde_json::json!([{"rate":44100,"channels":2}]);
+    assert_eq!(sink_format(&graph, 31).unwrap().1, Some(44100));
+    graph[1]["info"]["params"]["Format"][0]["channels"] = 1.into();
+    assert!(sink_format(&graph, 31).is_err());
+    graph[1]["info"]["params"]["Format"] = serde_json::json!([{"rate":16000,"channels":2}]);
+    assert!(sink_format(&graph, 31).is_err());
 }
 
 #[test]

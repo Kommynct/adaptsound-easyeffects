@@ -345,7 +345,8 @@ fn run() -> Result<()> {
     }
     if sub == "check" {
         let ee = preset::detect(skip)?;
-        return audio::Pipe::new(&audio::Sink::detect()?, &ee)?.check();
+        let sink = audio::Sink::detect()?;
+        return audio::Pipe::new(&sink, &ee)?.check(&sink);
     }
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
     let file = dir.join("session.json");
@@ -394,7 +395,7 @@ fn run() -> Result<()> {
         lock.try_lock().map_err(|_| Error::State)?;
         let save = |s: &Session| atomic(&file, &s.value()).map_err(|_| Error::State);
         let mut player = audio::Pipe::new(&sink, &ee)?;
-        player.check()?;
+        player.check(&sink)?;
         let mut keys = audio::Terminal::open()?;
         save(&s)?;
         Test {
