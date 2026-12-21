@@ -1,4 +1,4 @@
-use crate::{Error, Result, Session};
+use crate::{EarOrder, Error, Result, Session};
 use std::{fs::File, io::Read};
 
 // Design limits in digital peak dBFS. UNVERIFIED: acoustic output at the ear.
@@ -52,7 +52,7 @@ impl Session {
                 retest: false,
             })
         };
-        if self.legacy_order {
+        if self.ear_order == EarOrder::Blocked {
             for ear in ears {
                 for hz in LEGACY_ORDER {
                     add(ear, hz);
@@ -84,10 +84,36 @@ impl Session {
                 retest: true,
             });
         }
+        if self.ear_order == EarOrder::Varied {
+            self.vary_lead(&mut plan);
+        }
         plan
     }
+    // Keep one track per ear in each pair. Only completed pairs may affect
+    // the order, so a checkpoint partway through a pair always replays it.
+    fn vary_lead(&self, plan: &mut [Task]) {
+        let mut rotation = 0;
+        for i in (2..plan.len()).step_by(2) {
+            let (Some(a), Some(b)) = (self.level(plan[i - 2]), self.level(plan[i - 1])) else {
+                break;
+            };
+            // Use the previous readings as a deterministic scheduling input.
+            // They may be at different frequencies and have no diagnostic role here.
+            rotation += i / 2 + a.abs_diff(b) as usize / 5;
+            let lead = if i >= 4 && plan[i - 2].ear == plan[i - 4].ear {
+                1 - plan[i - 2].ear
+            } else if rotation % 4 >= 2 {
+                1 - self.first
+            } else {
+                self.first
+            };
+            if plan[i].ear != lead {
+                plan.swap(i, i + 1);
+            }
+        }
+    }
     pub(super) fn catch_before(&self, plan: &[Task], done: usize) -> Option<usize> {
-        if self.legacy_order {
+        if self.ear_order == EarOrder::Blocked {
             return (done % 4 == 2).then_some(3);
         }
         // One silent trial per complete group of four thresholds. Derive both

@@ -37,6 +37,10 @@ Each pair of numbers below gives the conventional result first and Bayesian seco
 
 The largest tradeoff was in the frequent-lapse group. Errors above 10 dB rose from 0.92% to 1.14%, and 53 of the 2,000 pairs failed to finish on at least one method. In the single-frequency dip case, average error at the affected point fell from 2.558 to 2.410 dB, but missed extension triggers rose from 7 to 15. In the 42 dB asymmetry case, missed flags fell from 159 to 144. No masking or acoustic cross-hearing was simulated.
 
+## Effect of varying the ear order
+
+Rerunning all 16,000 cases with the new ear selection produced the same reported results in every group as strict alternation. The simulation assigns response variation by ear, frequency and visit, so it cannot evaluate attention, fatigue or how switching sides feels. The original Bayesian example now starts `L R R L L R L R R L` when starting on the left. Each letter represents a completed threshold.
+
 ## Reproduce the comparison
 
 Run these silent tests from the checkout. The first prints the two presentation counts and the Bayesian audiogram. The second runs the longer simulation separately from routine tests.

@@ -75,7 +75,14 @@ fn simulate(mut s: Session) -> Session {
     if s.bayesian {
         assert_eq!(player.calls, 113);
     } else {
-        assert_eq!(player.calls, if s.legacy_order { 135 } else { 134 });
+        assert_eq!(
+            player.calls,
+            if s.ear_order == EarOrder::Blocked {
+                135
+            } else {
+                134
+            }
+        );
     }
     assert!(volume.paused);
     println!(
@@ -335,7 +342,7 @@ fn invalid_state() {
     v["results"] = json!([]);
     assert!(Session::decode(&v).is_none());
     let mut v = session().value();
-    v["version"] = json!(4);
+    v["version"] = json!(6);
     assert!(Session::decode(&v).is_none());
 }
 
@@ -353,13 +360,87 @@ fn legacy_sessions_keep_the_original_order_and_match_simulated_thresholds() {
 }
 
 #[test]
+fn varied_leads_follow_answers_and_preserve_each_ears_sequence() {
+    for bayesian in [false, true] {
+        for first in [0, 1] {
+            let mut s = session();
+            s.first = first;
+            s.bayesian = bayesian;
+            let mut fixed = session();
+            fixed.first = first;
+            fixed.bayesian = bayesian;
+            fixed.ear_order = EarOrder::Alternating;
+            let mut tasks = Vec::new();
+            while let Some(t) = s.next() {
+                let saved = s.value();
+                s = Session::decode(&saved).unwrap();
+                assert_eq!(s.next(), Some(t));
+                assert_eq!(s.value(), saved);
+                tasks.push(t);
+                s.record(t, listener(t));
+                let old = fixed.next().unwrap();
+                assert_eq!(old.ear, (first + tasks.len() - 1) % 2);
+                fixed.record(old, listener(old));
+                fixed = Session::decode(&fixed.value()).unwrap();
+            }
+            assert_eq!(tasks, s.plan());
+            assert_eq!(tasks[0].ear, first);
+            assert_eq!(tasks[1].ear, 1 - first);
+            assert!(
+                tasks
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .all(|p| p[0].ear != p[1].ear)
+            );
+            assert!(tasks.windows(2).any(|p| p[0].ear == p[1].ear));
+            assert!(
+                tasks
+                    .windows(3)
+                    .all(|p| p.iter().any(|t| t.ear != p[0].ear))
+            );
+            for ear in 0..2 {
+                let side = |t: &&Task| t.ear == ear;
+                assert!(
+                    tasks
+                        .iter()
+                        .filter(side)
+                        .eq(fixed.plan().iter().filter(side))
+                );
+            }
+            println!(
+                "Bayesian {bayesian}, first {first}: {}",
+                tasks
+                    .iter()
+                    .map(|t| if t.ear == 0 { 'L' } else { 'R' })
+                    .collect::<String>()
+            );
+        }
+    }
+}
+
+#[test]
+fn prior_thresholds_change_which_ear_leads_even_with_identical_frequencies() {
+    let lead = |right| {
+        let mut s = session();
+        for level in [-75, right] {
+            s.record(s.next().unwrap(), level);
+        }
+        s.next().unwrap().ear
+    };
+    assert_ne!(lead(-75), lead(-70));
+}
+
+#[test]
 fn answers_control_each_ears_route_and_catches_across_resume() {
     let mut s = session();
     s.first = 1;
     let mut catches = Vec::new();
     for done in 0..18 {
         let t = s.next().unwrap();
-        assert_eq!(t.ear, 1 - done % 2);
+        if done % 2 == 1 {
+            assert_ne!(s.plan()[done - 1].ear, t.ear);
+        }
         let expected = [
             [1000, 2000, 3000, 500, 4000, 8000, 250, 6000, 1000],
             [1000, 2000, 4000, 500, 3000, 6000, 250, 8000, 1000],
@@ -412,7 +493,8 @@ fn both_ears_get_only_triggered_extensions_and_retest_last() {
     assert_eq!(s.plan().len(), 24);
     let mut resumed = Session::decode(&s.value()).unwrap();
     for f in [1500, 750, 375, 1000] {
-        for ear in [1, 0] {
+        let lead = resumed.next().unwrap().ear;
+        for ear in [lead, 1 - lead] {
             let t = resumed.next().unwrap();
             assert_eq!(
                 t,

@@ -153,6 +153,14 @@ fn ask(label: &str, default: &str) -> Result<String> {
     }
     .to_owned())
 }
+#[derive(Debug, Default, PartialEq)]
+enum EarOrder {
+    Blocked,
+    Alternating,
+    #[default]
+    Varied,
+}
+
 #[derive(Debug, Default)]
 struct Session {
     name: String,
@@ -160,7 +168,7 @@ struct Session {
     cap: f64,
     kind: String,
     first: usize,
-    legacy_order: bool,
+    ear_order: EarOrder,
     bayesian: bool,
     ears: [BTreeMap<u32, i32>; 2],
     repeat: [Option<i32>; 2],
@@ -216,12 +224,10 @@ impl Session {
                 results.push(json!([t.ear, t.hz, t.retest, v]));
             }
         }
-        let version = if self.bayesian {
-            3
-        } else if self.legacy_order {
-            1
-        } else {
-            2
+        let version = match self.ear_order {
+            EarOrder::Blocked => 1,
+            EarOrder::Alternating => 2 + u8::from(self.bayesian),
+            EarOrder::Varied => 4 + u8::from(self.bayesian),
         };
         json!({"version":version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
             "cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
@@ -236,12 +242,14 @@ impl Session {
             v["first"].as_str()?,
         )
         .ok()?;
-        match v["version"].as_u64()? {
-            1 => s.legacy_order = true,
-            2 => (),
-            3 => s.bayesian = true,
+        let version = v["version"].as_u64()?;
+        s.ear_order = match version {
+            1 => EarOrder::Blocked,
+            2 | 3 => EarOrder::Alternating,
+            4 | 5 => EarOrder::Varied,
             _ => return None,
         };
+        s.bayesian = matches!(version, 3 | 5);
         for row in v["results"].as_array()? {
             let t = s.next()?;
             let db = i32::try_from(row[3].as_i64()?).ok()?;
