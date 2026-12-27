@@ -63,10 +63,12 @@ EOF
 cat >"$db/equalizerrc" <<'EOF'
 [soe][Equalizer#0]
 inputGain=-3
+bypass=true
 [soe][Equalizer#2]
 viewLeftChannel=false
 EOF
-cp "$db/easyeffectsrc" "$HOME/original"
+printf '[soe][Limiter#0]\nbypass=true\n' >"$db/limiterrc"
+cp "$db/easyeffectsrc"  "$HOME/original"
 cp "$db/equalizerrc" "$HOME/old"
 python3 - <<'PY'
 import os,json
@@ -106,6 +108,47 @@ for i,(f,q,gains) in enumerate(eq["filters"]):
             for field,expected in (("Mode",6),("Slope",0),("Frequency",f),("Gain",gain),("Q",q)):
                 assert abs(float(get(key+field))-expected)<0.01
 print("Verified both channels via EasyEffects IPC and preserved equalizer#0")
+PY
+# Measure the actual plugin cascade with a synthetic impulse, in the null graph.
+python3 - <<'PY'
+import array,cmath,json,math,os,subprocess,tempfile,time
+assert "adaptsound_null" in subprocess.check_output(["wpctl","inspect","@DEFAULT_AUDIO_SINK@"],text=True)
+eq=json.load(open(os.environ["XDG_STATE_HOME"]+"/adaptsound/Fixture.eq.json"))
+args=["pw-cat","--raw","--format","f32","--channels","2","--channel-map","FL,FR","--rate","48000"]
+with tempfile.TemporaryFile() as f:
+    rec=subprocess.Popen(args+["--record","--properties","{ stream.capture.sink = true }","--target","adaptsound_null","-"],stdout=f)
+    try:
+        time.sleep(.3)
+        signal=array.array("f",[0.])*(48000*3)
+        signal[48000]=signal[48001]=.005
+        subprocess.run(args+["--playback","--target","easyeffects_sink","-"],input=signal.tobytes(),check=True)
+        time.sleep(.2)
+    finally:
+        rec.terminate()
+        rec.wait()
+    f.seek(0)
+    samples=array.array("f",f.read())
+for ear in (0,1):
+    h=samples[ear::2]
+    peak=max(range(len(h)),key=lambda i:abs(h[i]))
+    h=h[peak-64:peak+8192]
+    assert len(h)==8256 and abs(sum(h))>1e-7
+    errors=[]
+    for i in range(81):
+        z=cmath.exp(-2j*math.pi*250*2**(i/16)/48000)
+        actual=0
+        for x in reversed(h):
+            actual=x+actual*z
+        model=1
+        for freq,q,gains in eq["filters"]:
+            a=10**(gains[ear]/40)
+            w=2*math.pi*freq/48000
+            alpha=math.sin(w)/(2*q)
+            base=1-2*math.cos(w)*z+z*z
+            model*=(base+alpha*a*(1-z*z))/(base+alpha/a*(1-z*z))
+        errors.append(abs(20*math.log10(abs(actual/sum(h)/model))))
+    print(f"Channel {ear}, maximum impulse shape error relative to DC {max(errors):.4f} dB")
+    assert max(errors)<0.05
 PY
 if echo continue | "$bin" load --eq=2 > "$HOME/live.log"; then exit 1; fi
 wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep 0.43
