@@ -55,11 +55,18 @@ impl Player for Listener {
         self.count += 1;
         let i = FREQ.iter().position(|&hz| hz == t.task.hz).unwrap();
         let e = t.task.ear;
-        let d = t.db as f64 - self.truth[e][i];
+        let fatigue = (self.count as f64 / 160.).min(1.);
+        let drift = if self.case == 10 { 8. * fatigue } else { 0. };
+        let d = t.db as f64 - self.truth[e][i] - drift;
         let (scale, lapse) = match self.case {
             0 => return Ok(Some(!t.silent && d >= 0.)),
             1 => (1.6, 0.),
             5 => (2.5, 0.05),
+            8 => (1.6, 0.12),
+            9 => (1.6 + 1.6 * fatigue, 0.01 + 0.07 * fatigue),
+            11 => return Ok(Some(false)),
+            12 => return Ok(Some(true)),
+            13 => (4., 0.10),
             _ => (1.6, 0.01),
         };
         let n = &mut self.visits[e][i];
@@ -69,6 +76,8 @@ impl Player for Listener {
         }
         let p = if t.silent {
             lapse
+        } else if self.case == 8 {
+            lapse + (0.99 - lapse) / (1. + (-d / scale).exp())
         } else if self.case == 7 {
             0.01 + 0.96 * (0.5 + d / 10.).clamp(0., 1.)
         } else {
