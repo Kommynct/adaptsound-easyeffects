@@ -7,7 +7,7 @@ fn paired_rows() {
             let path = out.join(worker.to_string());
             scope.spawn(move || {
                 let mut file = io::BufWriter::new(File::create(path).unwrap());
-                for (first, cases, size) in [(20000, 8, 2000), (40000, 8, 2000), (80000, 14, 1000)]
+                for (first, cases, size) in [(20000, 8, 2000), (40000, 8, 2000), (180000, 14, 2000)]
                 {
                     for case in 0..cases {
                         let start = first + case * size;

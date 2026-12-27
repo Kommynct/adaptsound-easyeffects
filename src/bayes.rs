@@ -120,7 +120,7 @@ pub fn order(ear: &BTreeMap<u32, i32>) -> [u32; 8] {
 
 // Hypotheses are now detection midpoints. The coarse GP scheduling quadrature
 // above remains unchanged so legacy checkpoint order is reproducible.
-pub const MAX_PROBES: usize = 24;
+pub const MAX_PROBES: usize = 36;
 const SIZE: usize = (TOP - FLOOR + 1) as usize;
 const TOP: i32 = CEILING - 5;
 type Posterior = [f64; SIZE];
@@ -132,17 +132,20 @@ pub struct Reading {
     pub bounds: [i32; 4],
 }
 
-static RESPONSE: LazyLock<[(f64, f64); 2 * SIZE - 1]> = LazyLock::new(|| {
+type Responses = [(f64, f64); 2 * SIZE - 1];
+fn responses(floor: f64) -> Responses {
     from_fn(|i| {
         let x = i as f64 - (SIZE - 1) as f64;
-        let p = 0.02 + 0.96 / (1. + (-x / 1.65).exp());
+        let p = floor + (0.98 - floor) / (1. + (-x / 1.65).exp());
         (p, entropy(p))
     })
-});
+}
+static RESPONSE: LazyLock<Responses> = LazyLock::new(|| responses(0.02));
+static CAUTIOUS: LazyLock<Responses> = LazyLock::new(|| responses(0.08));
 
-fn likelihood(db: i32) -> &'static [(f64, f64)] {
+fn likelihood(db: i32, table: &Responses) -> &[(f64, f64)] {
     let end = (db - FLOOR) as usize + SIZE;
-    &RESPONSE[end - SIZE..end]
+    &table[end - SIZE..end]
 }
 
 fn quantile(weights: &Posterior, mut q: f64) -> f64 {
@@ -155,14 +158,21 @@ fn quantile(weights: &Posterior, mut q: f64) -> f64 {
     TOP as f64
 }
 
-fn choose(weights: &Posterior, low: i32, high: i32, step: i32, origin: i32) -> i32 {
+fn choose(
+    table: &Responses,
+    weights: &Posterior,
+    low: i32,
+    high: i32,
+    step: i32,
+    origin: i32,
+) -> i32 {
     let mut best = (f64::NEG_INFINITY, low.clamp(FLOOR, TOP));
     for db in low.max(FLOOR)..=high.min(TOP) {
         if (db - origin) % step != 0 && db != FLOOR && db != TOP {
             continue;
         }
         let (mut heard, mut noise) = (0., 0.);
-        for (&w, &(p, h)) in weights.iter().rev().zip(likelihood(db)) {
+        for (&w, &(p, h)) in weights.iter().rev().zip(likelihood(db, table)) {
             heard += w * p;
             noise += w * h;
         }
@@ -178,6 +188,7 @@ pub fn measure(
     ear: &BTreeMap<u32, i32>,
     hz: u32,
     start: i32,
+    false_alarm: bool,
     mut trial: impl FnMut(i32) -> Result<bool>,
 ) -> Result<Reading> {
     let mut model = INITIAL.clone();
@@ -200,10 +211,11 @@ pub fn measure(
     for w in &mut weights {
         *w = 0.90 * *w / sum + 0.10 / SIZE as f64;
     }
+    let table = if false_alarm { &CAUTIOUS } else { &RESPONSE };
     let mut db = if hz == 1000 {
         start
     } else {
-        choose(&weights, START, -65, 5, 0)
+        choose(table, &weights, START, -65, 5, 0)
     };
     let mut history = [(0, false); MAX_PROBES];
     let (mut miss, mut hit) = (FLOOR - 1, TOP + 1);
@@ -219,7 +231,7 @@ pub fn measure(
         }
         history[n - 1] = (db, yes);
         let mut sum = 0.;
-        for (w, &(p, _)) in weights.iter_mut().rev().zip(likelihood(db)) {
+        for (w, &(p, _)) in weights.iter_mut().rev().zip(likelihood(db, table)) {
             *w *= if yes { p } else { 1. - p };
             sum += *w;
         }
@@ -246,12 +258,23 @@ pub fn measure(
             }
         }
         let careful = hz == 1000 || miss - hit >= 5;
-        let enough = if miss - hit >= 5 { 3 } else { 2 };
+        let misses = if miss - hit >= 5 { 3 } else { 2 };
+        // Several chance hits can otherwise establish a spuriously quiet
+        // bracket. A previous catch also raises the likelihood floor.
+        let offset = model.mean[k] - center as f64;
+        let hits = if offset > 9. || false_alarm {
+            4
+        } else if conflict || offset > 4. {
+            3
+        } else {
+            misses
+        };
         let goal = if careful { 5.5 } else { 7.4 };
         let precise = (conflict || hit - miss == 1 || n >= 12)
             && width <= goal
-            && support.iter().all(|&x| x >= enough);
-        let uncertain = n >= 12 && width <= 9. && support.iter().all(|&x| x >= 2);
+            && support[0] >= misses
+            && support[1] >= hits;
+        let uncertain = n >= 12 && width <= 9. && support[0] >= 2 && support[1] >= hits.min(3);
         if bracket && (precise || uncertain) {
             let db = if hit - miss == 1 && (center - hit).abs() <= 2 && hit <= hi.floor() as i32 {
                 hit
@@ -274,15 +297,14 @@ pub fn measure(
         let (mut low, mut high) = (db - 10, db + 5);
         // A candidate near the median can be repeatedly disputed. Seek
         // independent support on the missing side within the slew limits.
-        if bracket && !conflict && step == 1 && hit - miss > 1 && miss + 1 <= high && hit - 1 >= low
-        {
+        if bracket && !conflict && step == 1 && hit - miss > 1 && miss < high && hit > low {
             low = low.max(miss + 1);
             high = high.min(hit - 1);
         } else if bracket && width <= goal + 1. {
-            if support[0] < enough && support[1] >= enough {
+            if support[0] < misses && support[1] >= hits {
                 high = high.min((center - step).max(low + step));
             }
-            if support[1] < enough && support[0] >= enough {
+            if support[1] < hits && support[0] >= misses {
                 low = low.max((center + step).min(high - step));
             }
         }
@@ -299,7 +321,7 @@ pub fn measure(
                 high = db - 1;
                 low = FLOOR + 1;
             }
-            choose(&weights, low, high, step, db)
+            choose(table, &weights, low, high, step, db)
         };
     }
     Err(crate::Error::Inconsistent)
@@ -331,7 +353,7 @@ mod tests {
         let ear = BTreeMap::from([(1000, -75), (2000, -80), (4000, -80)]);
         for actual in (FLOOR + 5..CEILING).step_by(5) {
             let mut probes = Vec::new();
-            let got = measure(&ear, 3000, START, |db| {
+            let got = measure(&ear, 3000, START, false, |db| {
                 assert!((FLOOR..CEILING).contains(&db));
                 if let Some(&last) = probes.last() {
                     assert!((-10..=5).contains(&(db - last)));
@@ -349,7 +371,7 @@ mod tests {
     #[test]
     fn fine_probes_are_conditional_and_bounded() {
         let mut probes = vec![];
-        let r = measure(&BTreeMap::new(), 1000, START, |db| {
+        let r = measure(&BTreeMap::new(), 1000, START, false, |db| {
             probes.push(db);
             Ok(db >= -72)
         })
@@ -367,15 +389,28 @@ mod tests {
     #[test]
     fn never_infer_a_threshold_outside_the_search_or_swallow_pause() {
         for heard in [true, false] {
-            let result = measure(&BTreeMap::new(), 1000, START, |db| {
+            let result = measure(&BTreeMap::new(), 1000, START, false, |db| {
                 assert!((FLOOR..CEILING).contains(&db));
                 Ok(heard)
             });
             assert!(matches!(result, Err(Error::Limit)));
         }
         assert!(matches!(
-            measure(&BTreeMap::new(), 1000, START, |_| Err(Error::Pause)),
+            measure(&BTreeMap::new(), 1000, START, false, |_| Err(Error::Pause)),
             Err(Error::Pause)
         ));
     }
+}
+
+#[test]
+fn prior_false_alarm_raises_model_floor_and_requires_local_hits() {
+    assert!(CAUTIOUS[0].0 > RESPONSE[0].0);
+    let mut hits = 0;
+    let reading = measure(&BTreeMap::new(), 3000, START, true, |level| {
+        let heard = level >= -75;
+        hits += usize::from(heard);
+        Ok(heard)
+    })
+    .unwrap();
+    assert!(hits >= 3 && reading.db.abs_diff(-75) <= 2);
 }

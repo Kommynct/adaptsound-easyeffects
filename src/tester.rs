@@ -333,7 +333,7 @@ impl Test<'_> {
         let catch = s.catch_before(plan, done);
         let mut caught = None;
         let mut count = 0;
-        let db = crate::bayes::measure(ear, t.hz, start, |level| {
+        let db = crate::bayes::measure(ear, t.hz, start, s.false_alarms > 0, |level| {
             count += 1;
             if catch == Some(count) {
                 caught = Some(ask(level, true, false)?);

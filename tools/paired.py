@@ -75,10 +75,10 @@ def metrics(rows):
 
 with tempfile.TemporaryDirectory() as tmp:
     old, new = [simulate(Path(tmp) / name, name == "old") for name in ("old", "new")]
-    assert old.keys() == new.keys() and len(old) == 46000
+    assert old.keys() == new.keys() and len(old) == 60000
     print("set case method pairs failures mean median p95 MAE RMSE bias >5% >10% EQ-MAE EQ-RMSE cover50 cover90 width90 warnings catches%")
-    for start in (20000, 40000, 80000):
-        for case in [-1] + list(range(14 if start == 80000 else 8)):
+    for start in (20000, 40000, 180000):
+        for case in [-1] + list(range(14 if start == 180000 else 8)):
             ids = [i for i, (key, _) in old.items() if int(key[0]) == start and
                    (int(key[1]) == case if case >= 0 else int(key[1]) < 8)]
             paired = [i for i in ids if len(old[i][1]) == len(new[i][1]) == 25]
