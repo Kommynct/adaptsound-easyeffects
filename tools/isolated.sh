@@ -85,7 +85,20 @@ printf '2\napply\n' | "$bin" load > "$HOME/load.log"
 cmp "$HOME/original" "$db/easyeffectsrc"
 grep 'viewLeftChannel=false' "$db/equalizerrc"
 easyeffects --service-mode > "$HOME/ee.log" 2>&1 & ee=$!
-sleep 1.5
+# Portal startup can be slow while the simulation is running. Wait for
+# both the local server and the EE playback node on this private bus.
+for ((i = 0; i < 300; i++)); do
+    kill -0 "$ee"
+    if [[ -S "$XDG_RUNTIME_DIR/EasyEffectsServer" ]] &&
+        "$REAL_DUMP" -N | jq -e 'any(.[]; .info.props["node.name"]=="easyeffects_sink")' >/dev/null; then
+        break
+    fi
+    sleep .1
+done
+if (( i == 300 )); then
+    cat "$HOME/ee.log" >&2
+    exit 1
+fi
 "$bin" check
 python3 - <<'PY'
 import socket,os,json
