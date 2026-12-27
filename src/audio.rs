@@ -113,6 +113,7 @@ fn feed(
     requests: mpsc::Receiver<Trial>,
     done: mpsc::SyncSender<()>,
     stop: Arc<AtomicBool>,
+    invalid: Arc<AtomicBool>,
 ) -> Result<()> {
     let frames = rate as usize / 200;
     let silence = vec![0; frames * 8];
@@ -125,6 +126,10 @@ fn feed(
         }
         if now.saturating_duration_since(next) > Duration::from_millis(30) {
             next = now;
+        }
+        // A graph fault must silence playback even if terminal output blocks.
+        if invalid.load(Ordering::Acquire) {
+            return Err(STALLED);
         }
         stdin.write_all(block).map_err(|_| STALLED)?;
         next += Duration::from_secs_f64((block.len() / 8) as f64 / rate as f64);
@@ -190,7 +195,9 @@ impl Pipe {
         let (tx, done) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
-        let worker = thread::spawn(move || feed(stdin, rate, rx, tx, cancel));
+        let invalid = Arc::new(AtomicBool::new(false));
+        let fault = invalid.clone();
+        let worker = thread::spawn(move || feed(stdin, rate, rx, tx, cancel, fault));
         let mut player = Self {
             child,
             worker: Some(worker),
@@ -200,7 +207,7 @@ impl Pipe {
             guard: None,
             finished: Instant::now(),
         };
-        player.guard = Some(Guard::new(sink, name, player.child.id())?);
+        player.guard = Some(Guard::new(sink, name, player.child.id(), invalid)?);
         Ok(player)
     }
     pub fn route(&self) -> &Guard {

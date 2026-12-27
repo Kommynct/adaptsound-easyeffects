@@ -258,6 +258,9 @@ impl Session {
         for row in v["results"].as_array()? {
             let t = s.next()?;
             let db = i32::try_from(row[3].as_i64()?).ok()?;
+            if !(tester::FLOOR..=tester::CEILING - 5).contains(&db) {
+                return None;
+            }
             let mut expected = json!([t.ear, t.hz, t.retest, db]);
             if s.version >= 7 {
                 if !row[4].is_null() {
@@ -273,10 +276,7 @@ impl Session {
                 }
                 expected.as_array_mut()?.push(row[4].clone());
             }
-            if row != &expected
-                || !(tester::FLOOR..=tester::CEILING - 5).contains(&db)
-                || (s.version < 7 && db % 5 != 0)
-            {
+            if row != &expected || (s.version < 7 && db % 5 != 0) {
                 return None;
             }
             s.record(t, db);
@@ -295,10 +295,13 @@ impl Session {
         }
     }
     fn report(&self, bands: &[dsp::Band], h: &dsp::Headroom, strict: bool) {
-        if self.version >= 6 {
+        if self.version >= 7 {
             println!("Bayesian test");
         } else {
-            println!("Legacy session • version {}", self.version);
+            println!(
+                "Legacy session • version {} • may include processing from the previous chain",
+                self.version
+            );
         }
         println!(
             "{} • {} • {:.0}% correction • {} • cap {} dB",
@@ -313,7 +316,7 @@ impl Session {
             h.peak[0], h.peak[1], h.l1[0], h.l1[1]
         );
         println!(
-            "Shared EQ input {:+.3} dB ({})",
+            "Base EQ input {:+.3} dB ({})",
             h.input,
             if strict { "L1" } else { "sine peak" }
         );
@@ -482,7 +485,7 @@ fn run() -> Result<()> {
         return Err(Error::State);
     }
     let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
-    if !s.path.is_null() && s.path[0][1] != sink.name {
+    if !s.path.is_null() && s.path["sink"]["name"] != sink.name {
         return Err(Error::Audio(
             "choose the same physical output as the saved test",
         ));

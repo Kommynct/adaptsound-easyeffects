@@ -77,7 +77,7 @@ fn rate(node: &Value) -> Result<Option<u32>> {
     Ok(Some(
         f["rate"]
             .as_u64()
-            .filter(|r| (16001..=384000).contains(r))
+            .filter(|r| (20000..=384000).contains(r))
             .ok_or(PHYSICAL)? as u32,
     ))
 }
@@ -135,20 +135,16 @@ impl Sink {
         }
         let gain = levels(&sink["info"]["params"]["Props"][0])?;
         let route_gain = levels(&route["props"])?;
-        let identity = json!([
-            default,
-            name,
-            serial(sink)?,
-            serial(device)?,
-            p["card.profile.device"],
-            params["Profile"][0]["index"],
-            params["Profile"][0]["name"],
-            params["Props"][0]["bluetoothAudioCodec"],
-            route["index"],
-            route["name"],
-            route_gain,
-            gain
-        ]);
+        let core = g
+            .iter()
+            .find(|v| v["type"] == "PipeWire:Interface:Core")
+            .ok_or(CHANGED)?;
+        let cookie = core["info"]["cookie"].as_u64().ok_or(CHANGED)?;
+        let identity = json!({"server":cookie,"default":default,"name":name,"node":serial(sink)?,
+            "card":serial(device)?,"port":p["card.profile.device"],
+            "profile":[params["Profile"][0]["index"],params["Profile"][0]["name"]],
+            "codec":params["Props"][0]["bluetoothAudioCodec"],
+            "route":[route["index"],route["name"],route_gain],"volume":gain});
         Ok(Self {
             name: name.into(),
             serial: serial(sink)?,
@@ -158,7 +154,27 @@ impl Sink {
     }
     pub fn playback(&self, name: &str) -> Command {
         let mut cmd = Command::new("pw-cat");
-        cmd.args(["--playback","--raw","--format","f32","--channels","2","--channel-map","FL,FR","--target",&self.serial.to_string(),"--latency","10ms","--properties",&format!("{{ node.name = \"{name}\" node.dont-move = true node.dont-fallback = true node.dont-reconnect = true stream.dont-remix = true }}")]);
+        let props = format!(
+            r#"{{ node.name = "{name}" application.name = "AdaptSound"
+            state.restore-target = false node.dont-move = true node.dont-fallback = true
+            node.dont-reconnect = true stream.dont-remix = true }}"#
+        );
+        cmd.args([
+            "--playback",
+            "--raw",
+            "--format",
+            "f32",
+            "--channels",
+            "2",
+            "--channel-map",
+            "FL,FR",
+            "--target",
+            &self.serial.to_string(),
+            "--latency",
+            "10ms",
+            "--properties",
+            &props,
+        ]);
         if self.rate != 0 {
             cmd.args(["--rate", &self.rate.to_string()]);
         }
@@ -312,7 +328,7 @@ impl Drop for Guard {
     }
 }
 impl Guard {
-    pub fn new(sink: &Sink, name: String, pid: u32) -> Result<Self> {
+    pub fn new(sink: &Sink, name: String, pid: u32, invalid: Arc<AtomicBool>) -> Result<Self> {
         let start = std::time::Instant::now();
         let route = loop {
             if let Ok(route) = Route::verify(&dump()?, sink, &name, pid) {
@@ -332,7 +348,7 @@ impl Guard {
         let stdout = monitor.stdout.take().ok_or(CHANGED)?;
         let guard = Self {
             monitor,
-            invalid: Arc::new(AtomicBool::new(false)),
+            invalid,
             sink: sink.clone(),
             name,
             pid,
@@ -358,6 +374,8 @@ impl Guard {
         });
         rx.recv_timeout(Duration::from_secs(2))
             .map_err(|_| CHANGED)?;
+        // Allow late session policy moves to surface before the first pulse.
+        thread::sleep(Duration::from_millis(200));
         guard.confirm()?;
         println!("Direct FL/FR links verified with silence. Volume unchanged.");
         Ok(guard)
@@ -376,7 +394,7 @@ impl Guard {
         self.check()
     }
     pub fn fingerprint(&self) -> Value {
-        json!([self.sink.identity, self.sink.rate, self.route.signature[2]])
+        json!({"sink":self.sink.identity,"rate":self.sink.rate,"stream":self.route.signature[2],"format":self.route.signature[6]})
     }
 }
 
@@ -400,6 +418,7 @@ mod tests {
             g.push(json!({"id":id+1,"info":{"props":{"node.id":2,"audio.channel":ch,"port.direction":"in"}}}));
             g.push(json!({"id":id+2,"info":{"props":{"object.serial":id+40},"state":"active","output-node-id":3,"input-node-id":2,"output-port-id":id,"input-port-id":id+1}}));
         }
+        g.push(json!({"id":19,"type":"PipeWire:Interface:Core","info":{"cookie":12}}));
         g
     }
     #[test]
