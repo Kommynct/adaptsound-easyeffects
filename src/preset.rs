@@ -1,5 +1,9 @@
 use crate::{Error, Result, command, dsp::Band, home, xdg};
-use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    os::unix::fs::OpenOptionsExt,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -7,30 +11,13 @@ use std::{
 };
 
 const APP: &str = "com.github.wwmm.easyeffects";
-const EQ: &str = "equalizer#0";
-const LIMITER: &str = "limiter#0";
+const BAD: Error = Error::Input("ambiguous or unsupported EasyEffects settings");
+const CLOSED: Error =
+    Error::Input("quit EasyEffects completely, then use load to apply the staged correction");
 
-pub trait Effects {
-    fn call(&self, args: &[&str]) -> Option<String>;
-}
-pub struct Install {
-    pub flatpak: bool,
-    pub dir: PathBuf,
-    pub help: String,
-    pub limiter: bool,
-}
-impl Effects for Install {
-    fn call(&self, args: &[&str]) -> Option<String> {
-        let mut cmd = if self.flatpak {
-            Command::new("flatpak")
-        } else {
-            Command::new("easyeffects")
-        };
-        if self.flatpak {
-            cmd.args(["run", APP]);
-        }
-        command(cmd.args(args))
-    }
+struct Install {
+    flatpak: bool,
+    dir: PathBuf,
 }
 fn schema(version: &str) -> Result<()> {
     if version.trim() == "easyeffects 8.3.3" {
@@ -40,9 +27,9 @@ fn schema(version: &str) -> Result<()> {
     }
 }
 
-// Check LV2 plugin revisions against the installed 1.2.37 TTL metadata.
+// Check LV2 plugin revisions against the verified 1.2.37 and 1.2.38 TTL metadata.
 // Nix wraps the binary with a private LV2_PATH.
-fn plugins(flatpak: bool) -> Result<bool> {
+fn plugins(flatpak: bool) -> Result<()> {
     let mut dirs = Vec::new();
     // UNVERIFIED at runtime: Flatpak layout and plugin discovery (native host).
     if flatpak {
@@ -77,110 +64,403 @@ fn plugins(flatpak: bool) -> Result<bool> {
             .find_map(|dir| fs::read_to_string(dir.join("lsp-plugins.lv2").join(name)).ok())
             .is_some_and(|ttl| ttl.contains("lv2:minorVersion 0 ;") && ttl.contains(micro))
     };
-    if !matches("para_equalizer_x32_lr.ttl", "lv2:microVersion 41 ;") {
+    if !["lv2:microVersion 41 ;", "lv2:microVersion 42 ;"]
+        .iter()
+        .any(|rev| matches("para_equalizer_x32_lr.ttl", rev))
+    {
         return Err(Error::Schema(
             "unverified LSP para_equalizer_x32_lr revision".into(),
         ));
     }
-    Ok(matches("sc_limiter_stereo.ttl", "lv2:microVersion 38 ;"))
-}
-
-pub fn detect(skip: bool) -> Result<Install> {
-    let mut ee = Install {
-        flatpak: false,
-        dir: PathBuf::new(),
-        help: String::new(),
-        limiter: false,
-    };
-    let version = if let Some(v) = ee.call(&["--version"]) {
-        v
-    } else {
-        ee.flatpak = true;
-        ee.call(&["--version"]).ok_or(Error::Missing)?
-    };
-    schema(&version)?;
-    ee.dir = if ee.flatpak {
-        home()?.join(".var/app").join(APP).join("data")
-    } else {
-        xdg("XDG_DATA_HOME", ".local/share")?
-    }
-    .join("easyeffects/output");
-    ee.help = ee.call(&["--help"]).unwrap_or_default();
-    ee.limiter = plugins(ee.flatpak)? && !skip;
-    println!(
-        "{} ({}) • {} • limiter {}",
-        version.trim(),
-        if ee.flatpak { "Flatpak" } else { "native" },
-        ee.dir.display(),
-        if ee.limiter {
-            "on"
-        } else if skip {
-            "skipped"
-        } else {
-            "unavailable or unverified"
-        }
-    );
-    Ok(ee)
-}
-
-pub fn load(ee: &dyn Effects, help: &str, name: &str, path: &Path) -> Result<()> {
-    let failure = || Error::Load(path.to_owned());
-    if !path.is_file()
-        || path
-            .parent()
-            .and_then(Path::parent)
-            .is_some_and(|base| base.join("input").join(format!("{name}.json")).exists())
-    {
-        return Err(failure());
-    }
-    ee.call(&["-l", name]).ok_or_else(failure)?;
-    let ok = if help.contains("--last-loaded-preset ") {
-        ee.call(&["-a", "output"]).is_some_and(|s| s.trim() == name)
-    } else if help.contains("--last-loaded-presets") {
-        ee.call(&["-s"]).is_some_and(|s| {
-            s.lines().any(|line| {
-                line.split_once(": ")
-                    .is_some_and(|(typ, v)| typ.eq_ignore_ascii_case("output") && v == name)
-            })
-        })
-    } else {
-        // -p lists available names. It cannot attest to activation.
-        false
-    };
-    if !ok {
-        return Err(failure());
-    }
-    println!("Confirmed EasyEffects output preset {name}");
     Ok(())
 }
 
-// Source: v8.3.3 {equalizer,limiter}_preset.cpp, presets_manager.cpp and KConfig.
-pub fn preset(bands: &[Band], input: f64, limiter: bool) -> Value {
-    let mut eq = json!({"bypass":false,"input-gain":input,"output-gain":0.0,"mode":"IIR",
-        "decramp":"Off","split-channels":true,"balance":0.0,"pitch-left":0.0,"pitch-right":0.0,
-        "num-bands":bands.len()});
-    for (e, side) in ["left", "right"].iter().enumerate() {
-        for (i, b) in bands.iter().enumerate() {
-            eq[*side][format!("band{i}")] = json!({"type":"Bell","mode":"APO (DR)","slope":"x1",
-                "solo":false,"mute":false,"gain":b.gain[e],"frequency":b.hz,"q":b.q,"width":4.0});
-        }
+fn detect() -> Result<Install> {
+    let (flatpak, version) = if let Some(v) = command(Command::new("easyeffects").arg("--version"))
+    {
+        (false, v)
+    } else {
+        (
+            true,
+            command(Command::new("flatpak").args(["run", APP, "--version"]))
+                .ok_or(Error::Missing)?,
+        )
+    };
+    schema(&version)?;
+    plugins(flatpak)?;
+    let dir = if flatpak {
+        home()?.join(".var/app").join(APP).join("config")
+    } else {
+        xdg("XDG_CONFIG_HOME", ".config")?
     }
-    let mut output = json!({"blocklist":[],"plugins_order":[EQ],(EQ):eq});
-    if limiter {
-        output["plugins_order"] = json!([EQ, LIMITER]);
-        output[LIMITER] = json!({"mode":"Herm Thin","oversampling":"None","dithering":"None",
-            "sidechain-type":"Internal","bypass":false,"input-gain":0.0,"output-gain":0.0,
-            "lookahead":5.0,"attack":5.0,"release":5.0,"threshold":-1.0,"sidechain-preamp":0.0,
-            "stereo-link":100.0,"alr-attack":5.0,"alr-release":50.0,"alr-knee":0.0,
-            "alr-knee-smooth":-5.0,"alr":false,"gain-boost":false,
-            "input-to-sidechain":-80.01,"input-to-link":-80.01,"sidechain-to-input":-80.01,
-            "sidechain-to-link":-80.01,"link-to-input":-80.01,"link-to-sidechain":-80.01});
-    }
-    json!({"output":output})
+    .join("easyeffects/db");
+    Ok(Install { flatpak, dir })
 }
 
 #[test]
 fn only_verified_schema() {
     assert!(schema("easyeffects 8.3.3\n").is_ok());
     assert!(schema("easyeffects 8.3.30").is_err());
+}
+
+impl Install {
+    fn closed(&self) -> Result<()> {
+        if self.flatpak {
+            let running = command(Command::new("flatpak").args(["ps", "--columns=application"]))
+                .ok_or(CLOSED)?;
+            if running.lines().any(|v| v.trim() == APP) {
+                return Err(CLOSED);
+            }
+        } else {
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or(CLOSED)?;
+            // --version can leave a stale Qt lock. Never unlink it.
+            if runtime
+                .join("EasyEffectsServer")
+                .try_exists()
+                .map_err(|_| CLOSED)?
+            {
+                return Err(CLOSED);
+            }
+            match fs::read_to_string(runtime.join("easyeffects.lock")) {
+                Ok(data) => {
+                    let pid = data
+                        .lines()
+                        .next()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .ok_or(CLOSED)?;
+                    if Path::new("/proc")
+                        .join(pid.to_string())
+                        .try_exists()
+                        .map_err(|_| CLOSED)?
+                    {
+                        return Err(CLOSED);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err(CLOSED),
+            }
+        }
+        Ok(())
+    }
+}
+
+// Only accept the plain, unlocalized KConfig keys written by this schema.
+// Keep untouched lines byte-for-byte, including other output and input EQs.
+fn setting<'a>(data: &'a str, group: &str, key: &str) -> Result<Option<&'a str>> {
+    let mut active = false;
+    let mut found = None;
+    let mut seen = false;
+    for line in data.lines().map(str::trim) {
+        if line.starts_with('[') {
+            if line.contains("[$") || !line.ends_with(']') {
+                return Err(BAD);
+            }
+            active = line == group;
+            if active && std::mem::replace(&mut seen, true) {
+                return Err(BAD);
+            }
+        } else if active && let Some((k, v)) = line.split_once('=') {
+            if k.contains('[') {
+                return Err(BAD);
+            }
+            if k.trim() == key && found.replace(v.trim()).is_some() {
+                return Err(BAD);
+            }
+        }
+    }
+    Ok(found)
+}
+fn instances(config: &str) -> Result<Vec<u32>> {
+    let mut ids = Vec::new();
+    let plugins = setting(config, "[StreamOutputs]", "plugins")?.unwrap_or_default();
+    for entry in plugins.split(',') {
+        if let Some(id) = entry.trim().strip_prefix("equalizer#") {
+            let n = id.parse::<u32>().map_err(|_| BAD)?;
+            if n.to_string() != id || ids.contains(&n) {
+                return Err(BAD);
+            }
+            ids.push(n);
+        }
+    }
+    if ids.is_empty() {
+        return Err(Error::Input(
+            "add an output Equalizer in EasyEffects first, quit it, then use load",
+        ));
+    }
+    Ok(ids)
+}
+
+type Fields = BTreeMap<String, String>;
+fn replace_group(data: &str, group: &str, mut fields: Fields) -> Result<String> {
+    let mut out = String::with_capacity(data.len() + 2048);
+    let mut active = false;
+    let mut seen = false;
+    let mut keys = BTreeSet::new();
+    let flush = |out: &mut String, fields: &Fields| {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        for (k, v) in fields {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+    };
+    for raw in data.split_inclusive('\n') {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            if line.contains("[$") || !line.ends_with(']') {
+                return Err(BAD);
+            }
+            if active {
+                flush(&mut out, &fields);
+            }
+            active = line == group;
+            if active && std::mem::replace(&mut seen, true) {
+                return Err(BAD);
+            }
+        } else if active && !line.is_empty() && !line.starts_with('#') {
+            let k = line.split_once('=').ok_or(BAD)?.0.trim();
+            if !keys.insert(k) || k.contains('[') {
+                return Err(BAD);
+            }
+            if let Some(value) = fields.remove(k) {
+                out.push_str(&format!("{k}={value}\n"));
+                continue;
+            }
+        }
+        out.push_str(raw);
+    }
+    if !seen {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(group);
+        out.push('\n');
+    }
+    if active || !seen {
+        flush(&mut out, &fields);
+    }
+    Ok(out)
+}
+
+fn patch(data: &str, id: u32, bands: &[Band], input: f64) -> Result<String> {
+    let group = format!("[soe][Equalizer#{id}]");
+    let output = setting(data, &group, "outputGain")?
+        .unwrap_or("0")
+        .parse::<f64>()
+        .map_err(|_| BAD)?;
+    let input = input - output.max(0.);
+    if !(-36.0..=36.).contains(&output) || !(-36.0..=0.).contains(&input) || bands.len() > 32 {
+        return Err(Error::Dsp);
+    }
+    let mut fields = Fields::new();
+    for (k, v) in [
+        ("mode", "0"),
+        ("decramp", "0"),
+        ("splitChannels", "true"),
+        ("pitchLeft", "0"),
+        ("pitchRight", "0"),
+        ("balance", "0"),
+    ] {
+        fields.insert(k.into(), v.into());
+    }
+    fields.insert("numBands".into(), bands.len().max(1).to_string());
+    fields.insert("inputGain".into(), input.to_string());
+    let mut result = replace_group(data, &group, fields)?;
+    for (e, side) in ["left", "right"].iter().enumerate() {
+        let mut fields = Fields::new();
+        // EE binds all 32 LSP bands even when numBands hides some of them.
+        for i in 0..32 {
+            let mut put = |key: &str, v: String| {
+                fields.insert(format!("band{i}{key}"), v);
+            };
+            put("Solo", "false".into());
+            if let Some(b) = bands.get(i).filter(|b| b.gain[e] != 0.) {
+                put("Type", "1".into());
+                put("Mode", "6".into());
+                put("Slope", "0".into());
+                put("Mute", "false".into());
+                put("Frequency", b.hz.to_string());
+                put("Q", b.q.to_string());
+                put("Gain", b.gain[e].to_string());
+            } else {
+                put("Type", "0".into());
+            }
+        }
+        result = replace_group(&result, &format!("[soe][Equalizer#{id}#{side}]"), fields)?;
+    }
+    Ok(result)
+}
+
+fn read(path: &Path) -> Result<String> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => fs::read_to_string(path).map_err(|_| BAD),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        _ => Err(BAD),
+    }
+}
+
+fn commit(
+    dir: &Path,
+    config: &str,
+    id: u32,
+    bands: &[Band],
+    input: f64,
+    validate: impl Fn() -> Result<()>,
+) -> Result<()> {
+    let path = dir.join("equalizerrc");
+    if !instances(config)?.contains(&id) {
+        return Err(BAD);
+    }
+    let old = read(&path)?;
+    let new = patch(&old, id, bands, input)?;
+    if patch(&new, id, bands, input)? != new {
+        return Err(BAD);
+    }
+    // Respect KConfig's writer lock. Stage and fsync one complete replacement
+    // before checking the running app, membership and source bytes again.
+    struct Lock(PathBuf);
+    impl Drop for Lock {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let lock = path.with_extension("lock");
+    let file = fs::File::options()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock)
+        .map_err(|_| Error::Write)?;
+    let _cleanup = Lock(lock);
+    file.try_lock().map_err(|_| Error::Write)?;
+    crate::replace(&path, new.as_bytes(), || {
+        validate()?;
+        if read(&dir.join("easyeffectsrc"))? != config || read(&path)? != old {
+            return Err(BAD);
+        }
+        Ok(())
+    })
+}
+pub fn apply(requested: Option<u32>, bands: &[Band], input: f64) -> Result<()> {
+    let ee = detect()?;
+    if ee.closed().is_err()
+        && crate::ask(
+            "Quit EasyEffects completely, then press Enter (or type cancel)",
+            "continue",
+        )? != "continue"
+    {
+        return Err(Error::Input("cancelled"));
+    }
+    ee.closed()?;
+    let config = read(&ee.dir.join("easyeffectsrc"))?;
+    let ids = instances(&config)?;
+    let id = match requested {
+        Some(n) if ids.contains(&n) => n,
+        Some(_) => return Err(Error::Input("selected output EQ is absent")),
+        None if ids.len() == 1 => ids[0],
+        None => {
+            println!("Output equalizer instance numbers {ids:?}");
+            crate::ask("Choose a number", "cancel")?
+                .parse()
+                .ok()
+                .filter(|v| ids.contains(v))
+                .ok_or(Error::Input("no valid instance selected"))?
+        }
+    };
+    println!(
+        "Update only output equalizer#{id} in {}. Bypass and output trim are retained.",
+        ee.dir.display()
+    );
+    if crate::ask("Type apply to replace its filters", "cancel")? != "apply" {
+        return Err(Error::Input("cancelled"));
+    }
+    commit(&ee.dir, &config, id, bands, input, || ee.closed())?;
+    println!("Saved output equalizer#{id}. Reopen EasyEffects to use it.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const CHAIN: &str = "[StreamInputs]\nplugins=equalizer#1\n[StreamOutputs]\nplugins=equalizer#0,compressor#0,equalizer#12,limiter#0\nblocklist=a,b\noutputDevice=speaker\n";
+    const OTHER: &str = "[sie][Equalizer#12]\ninputGain=7\n[soe][Equalizer#0]\nnumBands=4\n[soe][Equalizer#0#left]\nband1Gain=4\n";
+    const EQ: &str = "[soe][Equalizer#12]\nviewLeftChannel=false\nbypass=true\noutputGain=2\nnumBands=32\n[soe][Equalizer#12#right]\nband0Width=3.5\nband12Type=1\nband12Solo=true\nband12Q=8\n";
+    const B: Band = Band {
+        hz: 1000.,
+        q: 2.,
+        gain: [0., 4.],
+        measured: true,
+    };
+
+    #[test]
+    fn selected_instance_only() {
+        assert_eq!(instances(CHAIN).unwrap(), [0, 12]);
+        for config in [
+            "",
+            "[StreamInputs]\nplugins=equalizer#0",
+            "[StreamOutputs]\nplugins=equalizer#1,equalizer#1",
+            "[StreamOutputs]\nplugins=equalizer#01",
+        ] {
+            assert!(instances(config).is_err());
+        }
+        let v = patch(&format!("{OTHER}{EQ}"), 12, &[B], -5.).unwrap();
+        assert!(v.starts_with(OTHER));
+        for item in [
+            "viewLeftChannel=false",
+            "bypass=true",
+            "outputGain=2",
+            "inputGain=-7",
+            "numBands=1",
+            "band0Width=3.5",
+            "band12Type=0",
+            "band12Solo=false",
+            "band12Q=8",
+            "band0Mode=6",
+            "band0Gain=4",
+            "band0Frequency=1000",
+            "band0Slope=0",
+            "band0Q=2",
+            "splitChannels=true",
+        ] {
+            assert!(v.lines().any(|s| s == item), "{item}");
+        }
+        for (side, kind) in [("left", "0"), ("right", "1")] {
+            assert_eq!(
+                setting(&v, &format!("[soe][Equalizer#12#{side}]"), "band0Type").unwrap(),
+                Some(kind)
+            );
+        }
+        assert!(patch(EQ, 12, &[B], -36.).is_err());
+        assert!(patch(&format!("{EQ}{EQ}"), 12, &[B], -1.).is_err());
+        assert!(patch("[soe][Equalizer#12][$i]", 12, &[B], -1.).is_err());
+        assert!(patch("", 12, &[], 0.).unwrap().contains("numBands=1"));
+    }
+    #[test]
+    fn cancellation_and_stale_configuration_never_publish_partial_settings() {
+        let dir = std::env::temp_dir().join(format!("adaptsound-eq-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let eq = dir.join("equalizerrc");
+        let main = dir.join("easyeffectsrc");
+        fs::write(&eq, EQ).unwrap();
+        fs::write(&main, CHAIN).unwrap();
+        assert!(commit(&dir, CHAIN, 12, &[B], -5., || Err(Error::Pause)).is_err());
+        assert!(commit(&dir, CHAIN, 1, &[B], -5., || Ok(())).is_err());
+        assert!(
+            commit(&dir, CHAIN, 12, &[B], -5., || {
+                fs::write(&main, "new").unwrap();
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(read(&eq).unwrap(), EQ);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::write(&main, CHAIN).unwrap();
+        commit(&dir, CHAIN, 12, &[B], -5., || Ok(())).unwrap();
+        assert_eq!(read(&eq).unwrap(), patch(EQ, 12, &[B], -5.).unwrap());
+        assert_eq!(read(&main).unwrap(), CHAIN);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -22,15 +22,16 @@ use std::{
 };
 use tester::{EAR, Test};
 
-const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--output=NODE] [--strict-headroom] [--no-limiter] [--debug]
-run (default)   test, write an output preset and load it once
+const HELP: &str = "adaptsound [run|test|generate|load|check] [options]
+run (default)   test, generate and offer to update one output EQ
 test            run the Bayesian test and save only
-generate        use the last complete test and write a preset
-load            load the saved profile's preset once
+generate        stage a private correction for the completed session
+load            apply the staged correction with EasyEffects closed
+--eq=N          select output equalizer#N for run or load
 check           verify the route with digital silence and unchanged volume
 --resume        continue the saved test from the last completed frequency
 --strict-headroom   apply the impulse L1 bound instead of the sine peak
---no-limiter    omit the post-EQ limiter
+--no-limiter    accepted for compatibility. No limiter changes
 --output=NODE   physical PipeWire node.name (default system output)
 --strength=F    fraction of relative deviation to correct (0–1, default 0.5)
 --debug         show command diagnostics
@@ -39,7 +40,7 @@ U / Backspace = undo one answer, P / q / Esc / Ctrl-C = save and pause.
 Exit codes
 0 success   2 usage/input   3 missing EasyEffects   4 schema unknown
 5 audio/terminal   6 level limit   7 inconsistent responses   8 state
-9 preset write   10 load unconfirmed   11 headroom   12 paused   13 internal";
+9 write failure   10 stale correction   11 headroom   12 paused   13 internal";
 static DEBUG: AtomicBool = AtomicBool::new(false);
 #[derive(Debug)]
 enum Error {
@@ -51,7 +52,7 @@ enum Error {
     Inconsistent,
     State,
     Write,
-    Load(PathBuf),
+    Stale,
     Dsp,
     Pause,
     Undo,
@@ -71,14 +72,8 @@ impl Error {
                 "inconsistent responses, stopping without a preset".into(),
             ),
             Self::State => (8, "state missing, invalid, busy or inaccessible".into()),
-            Self::Write => (9, "could not write preset".into()),
-            Self::Load(path) => (
-                10,
-                format!(
-                    "load not confirmed, check file and conflicting input name at {}",
-                    path.display()
-                ),
-            ),
+            Self::Write => (9, "write or sync failed, check the destination before retrying".into()),
+            Self::Stale => (10, "correction missing or stale, check output and run generate".into()),
             Self::Dsp => (11, "headroom cannot be bounded within EQ range".into()),
             Self::Pause => (12, "paused, use --resume to continue".into()),
             Self::Undo | Self::Internal => (13, "internal error".into()),
@@ -120,20 +115,29 @@ fn xdg(key: &str, fallback: &str) -> Result<PathBuf> {
         .filter(|p| p.is_absolute())
         .unwrap_or(home()?.join(fallback)))
 }
-fn atomic(path: &Path, value: &Value) -> io::Result<()> {
-    let dir = path.parent().unwrap();
-    fs::create_dir_all(dir)?;
+fn atomic(path: &Path, value: &Value) -> Result<()> {
+    let data = serde_json::to_vec_pretty(value).map_err(|_| Error::Write)?;
+    replace(path, &data, || Ok(()))
+}
+fn replace(path: &Path, data: &[u8], validate: impl FnOnce() -> Result<()>) -> Result<()> {
+    let dir = path.parent().ok_or(Error::Write)?;
+    fs::create_dir_all(dir).map_err(|_| Error::Write)?;
     let tmp = dir.join(format!(".adaptsound-{}.tmp", std::process::id()));
     let mut f = File::options()
         .create_new(true)
         .mode(0o600)
         .write(true)
-        .open(&tmp)?;
+        .open(&tmp)
+        .map_err(|_| Error::Write)?;
     let result = (|| {
-        serde_json::to_writer_pretty(&mut f, value)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()
+        f.write_all(data)
+            .and_then(|_| f.sync_all())
+            .map_err(|_| Error::Write)?;
+        validate()?;
+        fs::rename(&tmp, path).map_err(|_| Error::Write)?;
+        File::open(dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Error::Write)
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -397,8 +401,9 @@ fn retest_flag(difference: u32) -> bool {
 }
 
 fn run() -> Result<()> {
-    let (mut sub, mut resume, mut strict, mut skip) = (None, false, false, false);
+    let (mut sub, mut resume, mut strict) = (None, false, false);
     let mut output = None;
+    let mut eq = None;
     let mut strength = None;
     let mut explicit_bayesian = false;
     for arg in env::args().skip(1) {
@@ -423,7 +428,14 @@ fn run() -> Result<()> {
             "--bayesian" => explicit_bayesian = true, // compatibility with older commands
             "--resume" => resume = true,
             "--strict-headroom" => strict = true,
-            "--no-limiter" => skip = true,
+            "--no-limiter" => (),
+            _ if arg.starts_with("--eq=") && eq.is_none() => {
+                eq = Some(
+                    arg[5..]
+                        .parse::<u32>()
+                        .map_err(|_| Error::Input("invalid EQ number"))?,
+                )
+            }
             "run" | "test" | "generate" | "load" | "check" if sub.is_none() => sub = Some(arg),
             _ => return Err(Error::Input("invalid arguments, see --help")),
         }
@@ -436,11 +448,25 @@ fn run() -> Result<()> {
     if explicit_bayesian && !testing {
         return Err(Error::Input("--bayesian requires run or test"));
     }
+    if eq.is_some() && !matches!(sub, "load" | "run") {
+        return Err(Error::Input("--eq requires load or run"));
+    }
+    if sub == "load" && (strength.is_some() || strict) {
+        return Err(Error::Input("specify strength or strict mode on generate"));
+    }
     if sub == "check" {
         let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
         return audio::Pipe::new(&sink)?.route().confirm();
     }
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
+    fs::create_dir_all(&dir).map_err(|_| Error::State)?;
+    let lock = File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("lock"))
+        .map_err(|_| Error::State)?;
+    lock.try_lock().map_err(|_| Error::State)?;
     let file = dir.join("session.json");
     let mut s = if testing && !resume {
         Session::prompt(ask)?
@@ -452,15 +478,28 @@ fn run() -> Result<()> {
     if let Some(value) = strength {
         s.strength = value;
     }
-    let ee = preset::detect(skip)?;
-    let path = ee.dir.join(format!("{}.json", s.name));
     if !testing && s.next().is_some() {
         return Err(Error::State);
     }
-    if sub == "load" {
-        return preset::load(&ee, &ee.help, &s.name, &path);
-    }
     let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
+    if !s.path.is_null() && s.path[0][1] != sink.name {
+        return Err(Error::Audio(
+            "choose the same physical output as the saved test",
+        ));
+    }
+    let path = dir.join(format!("{}.eq.json", s.name));
+    let saved = if sub == "load" {
+        let v: Value = serde_json::from_slice(&fs::read(&path).map_err(|_| Error::Stale)?)
+            .map_err(|_| Error::Stale)?;
+        strict = v["strict"].as_bool().ok_or(Error::Stale)?;
+        s.strength = v["session"]["strength"]
+            .as_f64()
+            .filter(|x| (0.0..=1.).contains(x))
+            .ok_or(Error::Stale)?;
+        Some(v)
+    } else {
+        None
+    };
     if testing && s.next().is_some() {
         println!("Bayesian test • accuracy on headphones unverified");
         if resume && (s.version < 7 || s.path.is_null()) {
@@ -480,7 +519,7 @@ Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for dis
         println!("Only the digital signal is capped. Acoustic level is unknown.");
         if sub == "run" {
             println!(
-                "Loading replaces your output chain and blocklist. Save them in EasyEffects first."
+                "Applying requires an existing output equalizer and a fully closed EasyEffects."
             );
         }
         if !resume && file.exists() {
@@ -489,14 +528,6 @@ Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for dis
         if ask("Type start to proceed", "cancel")? != "start" {
             return Err(Error::Input("cancelled"));
         }
-        fs::create_dir_all(&dir).map_err(|_| Error::State)?;
-        let lock = File::options()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join("lock"))
-            .map_err(|_| Error::State)?;
-        lock.try_lock().map_err(|_| Error::State)?;
         let save = |s: &Session| atomic(&file, &s.value()).map_err(|_| Error::State);
         let mut player = audio::Pipe::new(&sink)?;
         let path = player.route().fingerprint();
@@ -511,7 +542,6 @@ Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for dis
         Test {
             player: &mut player,
             keys: &mut keys,
-
             random: File::open("/dev/urandom")
                 .map_err(|_| Error::Audio("missing random source"))?,
         }
@@ -520,17 +550,22 @@ Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for dis
 
     let bands = dsp::fit(&s, sink.rate)?;
     let head = dsp::analyze(&bands, sink.rate, strict)?;
-    let mut result = Ok(());
-    if sub != "test" {
-        if path.exists() && ask("Replace existing output preset? Type yes", "no")? != "yes" {
-            return Err(Error::Input("cancelled"));
-        }
-        atomic(&path, &preset::preset(&bands, head.input, ee.limiter)).map_err(|_| Error::Write)?;
-        println!("Preset saved to {}", path.display());
-        if sub == "run" {
-            result = preset::load(&ee, &ee.help, &s.name, &path)
-        }
-    }
     s.report(&bands, &head, strict);
-    result
+    if sub == "test" {
+        return Ok(());
+    }
+    let filters: Vec<_> = bands.iter().map(|b| json!([b.hz, b.q, b.gain])).collect();
+    let staged = json!({"session":s.value(),"rate":sink.rate,"output":sink.name,"strict":strict,"input":head.input,"filters":filters});
+    if let Some(saved) = saved {
+        if staged != saved {
+            return Err(Error::Stale);
+        }
+    } else {
+        atomic(&path, &staged)?;
+        println!("Correction staged at {}", path.display());
+    }
+    if sub == "generate" {
+        return Ok(());
+    }
+    preset::apply(eq, &bands, head.input)
 }

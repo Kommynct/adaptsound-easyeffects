@@ -98,7 +98,7 @@ struct Section {
     a: [f64; 2],
 }
 impl Section {
-    // EE 8.3.3 util.cpp and LSP 1.2.37 Filter::calc_apo_filter,
+    // EE 8.3.3 util.cpp and LSP 1.2.37–38 Filter::calc_apo_filter,
     // FLT_DR_APO_PEAKING. Normalize in f32, analyze in f64.
     fn bell(b: Band, ear: usize, rate: u32) -> Self {
         if b.gain[ear] == 0. {

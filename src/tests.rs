@@ -1,6 +1,5 @@
 use super::*;
-use crate::{dsp::*, preset::Effects, tester::*};
-use std::cell::RefCell;
+use crate::{dsp::*, tester::*};
 
 #[derive(Default)]
 struct Mock {
@@ -195,73 +194,6 @@ fn impulse_and_peak() {
     assert!((h.l1[0] - 20. * sum.log10()).abs() < 0.0001);
     b.gain = [-6., 0.];
     assert!(analyze(&[b], 44100, false).unwrap().input.abs() <= 0.02);
-}
-#[test]
-fn schema_and_order() {
-    let b = Band {
-        hz: 1000.,
-        q: 2.,
-        gain: [0., 5.],
-        measured: true,
-    };
-    let v = preset::preset(&[b], -5., true);
-    let o = &v["output"];
-    assert_eq!(o["plugins_order"], json!(["equalizer#0", "limiter#0"]));
-    let eq = &o["equalizer#0"];
-    assert_eq!(eq.as_object().unwrap().len(), 12);
-    assert_eq!(eq["mode"], "IIR");
-    assert_eq!(eq["split-channels"], true);
-    assert_eq!(eq["left"]["band0"]["gain"], 0.);
-    assert_eq!(
-        eq["right"]["band0"],
-        json!({"type":"Bell","mode":"APO (DR)","slope":"x1",
-        "frequency":1000.,"gain":5.,"solo":false,"mute":false,"width":4.,"q":2.})
-    );
-    assert_eq!(o["limiter#0"].as_object().unwrap().len(), 25);
-    assert_eq!(o["limiter#0"]["gain-boost"], false);
-    let v = preset::preset(&[b], -5., false);
-    assert!(v["output"].get("limiter#0").is_none());
-    assert_eq!(v["output"]["plugins_order"], json!(["equalizer#0"]));
-}
-struct FakeEE(RefCell<Vec<String>>, Option<&'static str>);
-impl Effects for FakeEE {
-    fn call(&self, args: &[&str]) -> Option<String> {
-        self.0.borrow_mut().push(args.join(" "));
-        self.1.map(String::from)
-    }
-}
-#[test]
-fn one_load_only() {
-    let path = Path::new("Cargo.toml");
-    for (help, reply, ok, n) in [
-        (
-            "--last-loaded-preset <preset-type>",
-            Some("Demo\n"),
-            true,
-            2,
-        ),
-        (
-            "--last-loaded-preset <preset-type>",
-            Some("Demo 2"),
-            false,
-            2,
-        ),
-        (
-            "--last-loaded-presets",
-            Some("input: Other\noutput: Demo"),
-            true,
-            2,
-        ),
-        ("--presets", Some("Demo"), false, 1),
-        ("--last-loaded-preset <preset-type>", None, false, 1),
-    ] {
-        let ee = FakeEE(RefCell::default(), reply);
-        assert_eq!(preset::load(&ee, help, "Demo", path).is_ok(), ok);
-        let calls = ee.0.borrow();
-        assert_eq!(calls.len(), n);
-        assert_eq!(calls[0], "-l Demo");
-        assert_eq!(calls.iter().filter(|s| s.starts_with("-l ")).count(), 1);
-    }
 }
 #[test]
 fn invalid_state() {
