@@ -109,4 +109,45 @@ print("Verified both channels via EasyEffects IPC and preserved equalizer#0")
 PY
 if echo continue | "$bin" load --eq=2 > "$HOME/live.log"; then exit 1; fi
 wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep 0.43
+# Test pause, resume and a real stream-time gain change confined to the null graph.
+python3 - "$bin" <<'PY'
+import os, pty, select, sys, time, subprocess, json
+def exercise(args, action, expected):
+    pid,fd=pty.fork()
+    if not pid:
+        os.environ.update(TERM="dumb",NO_COLOR="1")
+        os.execv(sys.argv[1],[sys.argv[1],"test","--output=adaptsound_null",*args])
+    before=b"" if args else b"\n"*5
+    os.write(fd,before+b"start\n")
+    end=time.monotonic()+8
+    output=b""
+    while time.monotonic()<end:
+        if not select.select([fd],[],[],0.1)[0]:
+            continue
+        try:
+            chunk=os.read(fd,4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        output+=chunk
+        if b"001" in output and b"PRACTICE" in output and action:
+            if action=="pause":
+                os.write(fd,b"p")
+            else:
+                subprocess.run(["wpctl","set-volume","@DEFAULT_AUDIO_SINK@","39%"],check=True)
+            action=None
+    else:
+        os.kill(pid,15)
+    status=os.waitpid(pid,0)[1]
+    os.close(fd)
+    assert os.waitstatus_to_exitcode(status)==expected and not action,output
+    state=json.load(open(os.environ["XDG_STATE_HOME"]+"/adaptsound/session.json"))
+    assert state["results"]==[]
+exercise([],"pause",12)
+exercise(["--resume"],"change",5)
+exercise(["--resume"],None,5)
+print("Verified pause, gain change during playback and mismatched resume")
+PY
+wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep 0.39
 INNER
