@@ -84,7 +84,6 @@ fn run(id: u32, case: u32) -> (Listener, Option<Session>) {
     let result = Test {
         player: &mut listener,
         keys: &mut Mock::default(),
-        volume: &mut Mock::default(),
         random: File::open("/dev/zero").unwrap(),
     }
     .run(&mut s, |_| Ok(()));

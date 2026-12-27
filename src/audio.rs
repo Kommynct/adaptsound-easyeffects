@@ -1,10 +1,10 @@
 use crate::{
     Error, Result, command,
     panel::Panel,
-    preset::Effects,
-    tester::{self, Console, Player, Trial, Update, Volume},
+    route::{Guard, Sink},
+    tester::{self, Console, Player, Trial, Update},
 };
-use serde_json::Value;
+
 use std::{
     fs::File,
     io::{Read, Write},
@@ -17,201 +17,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-const DEFAULT: &str = "@DEFAULT_AUDIO_SINK@";
-fn wp(args: &[&str]) -> Result<String> {
-    command(Command::new("wpctl").args(args)).ok_or(Error::Audio("wpctl failed"))
-}
-
-fn inspect(name: &str) -> Result<(String, String)> {
-    let info = wp(&["inspect", name])?;
-    let id = info
-        .strip_prefix("id ")
-        .and_then(|s| s.split_once(','))
-        .map(|x| x.0)
-        .filter(|s| s.parse::<u32>().is_ok())
-        .ok_or(Error::Audio("unknown sink id"))?;
-    let serial = info
-        .lines()
-        .find_map(|s| s.split_once("object.serial = "))
-        .ok_or(Error::Audio("unknown sink serial"))?
-        .1;
-    Ok((id.into(), serial.into()))
-}
-
-fn playback() -> Command {
-    let mut cmd = Command::new("pw-cat");
-    cmd.args([
-        "--playback",
-        "--raw",
-        "--format",
-        "f32",
-        "--channels",
-        "2",
-        "--channel-map",
-        "FL,FR",
-        "--target",
-        "easyeffects_sink",
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-    cmd
-}
-
-fn negotiated_rate(info: &Value) -> Result<Option<u32>> {
-    // EnumFormat lists capabilities. Only Format describes the active stream.
-    let format = &info["params"]["Format"][0];
-    if format.is_null() {
-        return Ok(None);
-    }
-    if format["channels"] != 2 {
-        return Err(Error::Audio(
-            "select physical stereo headphones as system default",
-        ));
-    }
-    let rate = format["rate"]
-        .as_u64()
-        .filter(|r| (16001..=384000).contains(r))
-        .ok_or(Error::Audio("invalid negotiated sink rate"))?;
-    Ok(Some(rate as u32))
-}
-
-fn sink_format(graph: &Value, id: u32) -> Result<(String, Option<u32>)> {
-    // A numeric pw-dump filter can return several nodes.
-    let info = &graph
-        .as_array()
-        .and_then(|rows| {
-            rows.iter().find(|node| {
-                node["id"] == id && node["info"]["props"]["media.class"] == "Audio/Sink"
-            })
-        })
-        .ok_or(Error::Audio("default sink not found"))?["info"];
-    let name = info["props"]["node.name"]
-        .as_str()
-        .ok_or(Error::Audio("missing sink name"))?;
-    if name == "easyeffects_sink" {
-        return Err(Error::Audio(
-            "select physical stereo headphones as system default",
-        ));
-    }
-    Ok((name.to_owned(), negotiated_rate(info)?))
-}
-
-fn sink_info(id: &str) -> Result<(String, Option<u32>)> {
-    let dump =
-        command(Command::new("pw-dump").arg(id)).ok_or(Error::Audio("cannot query PipeWire"))?;
-    let graph: Value =
-        serde_json::from_str(&dump).map_err(|_| Error::Audio("invalid PipeWire graph"))?;
-    sink_format(
-        &graph,
-        id.parse().map_err(|_| Error::Audio("unknown sink id"))?,
-    )
-}
-
-fn wait_rate(id: &str, name: &str) -> Result<u32> {
-    let start = Instant::now();
-    loop {
-        let (current, rate) = sink_info(id)?;
-        if current != name {
-            return Err(Error::Audio("default sink changed"));
-        }
-        if let Some(rate) = rate {
-            return Ok(rate);
-        }
-        if start.elapsed() >= Duration::from_secs(2) {
-            return Err(Error::Audio(
-                "no negotiated sink rate after silence, check the EasyEffects output",
-            ));
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-pub struct Sink {
-    id: String,
-    serial: String,
-    name: String,
-    pub rate: u32,
-    original: Option<String>,
-}
-impl Sink {
-    pub fn detect() -> Result<Self> {
-        let (id, serial) = inspect(DEFAULT)?;
-        let (name, rate) = sink_info(&id)?;
-        let rate = if let Some(rate) = rate {
-            rate
-        } else {
-            // Suspended sinks may expose no Format until a stream starts.
-            // pw-cat chooses the probe rate. Never use it for synthesis or EQ.
-            let zero =
-                File::open("/dev/zero").map_err(|_| Error::Audio("cannot open silence source"))?;
-            let mut probe = playback()
-                .arg("-")
-                .stdin(zero)
-                .spawn()
-                .map_err(|_| Error::Audio("cannot start silent pw-cat probe"))?;
-            let result = wait_rate(&id, &name);
-            let _ = probe.kill();
-            let _ = probe.wait();
-            result?
-        };
-        let sink = Self {
-            id,
-            serial,
-            name,
-            rate,
-            original: None,
-        };
-        sink.check()?;
-        println!("Default stereo sink {} • {rate} Hz", sink.name);
-        Ok(sink)
-    }
-    fn check(&self) -> Result<()> {
-        let (id, serial) = inspect(DEFAULT)?;
-        if id != self.id || serial != self.serial {
-            return Err(Error::Audio("default sink changed"));
-        }
-        Ok(())
-    }
-    fn volume(&self) -> Result<String> {
-        let v = wp(&["get-volume", &self.id])?;
-        v.trim()
-            .strip_prefix("Volume: ")
-            .filter(|x| x.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.))
-            .map(str::to_owned)
-            .ok_or(Error::Audio("sink muted or unknown volume"))
-    }
-}
-impl Volume for Sink {
-    fn full(&mut self) -> Result<()> {
-        self.check()?;
-        if self.original.is_none() {
-            self.original = Some(self.volume()?);
-        }
-        wp(&["set-volume", &self.id, "100%"])?;
-        if self.volume()? != "1.00" {
-            return Err(Error::Audio("could not confirm 100% volume"));
-        }
-        Ok(())
-    }
-    fn restore(&mut self) -> Result<()> {
-        if let Some(old) = self.original.take() {
-            let err = Error::Audio("could not restore volume, check headphones before use");
-            if inspect(&self.id).is_ok_and(|(_, serial)| serial == self.serial)
-                && wp(&["set-volume", &self.id, &old]).is_ok()
-            {
-                return Ok(());
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-}
-impl Drop for Sink {
-    fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
 
 fn stty(args: &[&str]) -> Result<String> {
     command(Command::new("stty").args(args).stdin(Stdio::inherit()))
@@ -350,19 +155,18 @@ fn feed(
 }
 
 // UNVERIFIED on physical hardware with audible stimuli. Tested through a
-// private null sink. External termination can prevent terminal/volume restoration.
-pub struct Pipe<'a> {
+// private null sink. External termination can prevent terminal restoration.
+pub struct Pipe {
     child: Child,
     worker: Option<thread::JoinHandle<Result<()>>>,
     requests: mpsc::SyncSender<Trial>,
     done: mpsc::Receiver<()>,
     stop: Arc<AtomicBool>,
-    links: [String; 4],
-    effects: &'a dyn Effects,
+    guard: Option<Guard>,
     finished: Instant,
 }
 
-impl Drop for Pipe<'_> {
+impl Drop for Pipe {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         let _ = self.child.kill();
@@ -372,20 +176,12 @@ impl Drop for Pipe<'_> {
         }
     }
 }
-impl<'a> Pipe<'a> {
-    pub fn new(sink: &Sink, effects: &'a dyn Effects) -> Result<Self> {
+impl Pipe {
+    pub fn new(sink: &Sink) -> Result<Self> {
         let name = format!("adaptsound_{}", std::process::id());
         let rate = sink.rate;
-        let mut child = playback()
-            .args([
-                "--rate",
-                &rate.to_string(),
-                "--latency",
-                "10ms",
-                "--properties",
-                &format!("{{ node.name = \"{name}\" }}"),
-                "-",
-            ])
+        let mut child = sink
+            .playback(&name)
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| Error::Audio("cannot start pw-cat"))?;
@@ -395,72 +191,34 @@ impl<'a> Pipe<'a> {
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let worker = thread::spawn(move || feed(stdin, rate, rx, tx, cancel));
-        let links = std::array::from_fn(|i| {
-            let ch = ["FL", "FR"][i % 2];
-            let (src, dst) = if i < 2 {
-                (name.as_str(), "easyeffects_sink")
-            } else {
-                ("ee_soe_output_level", sink.name.as_str())
-            };
-            format!("{src}:output_{ch}\n  |-> {dst}:playback_{ch}")
-        });
-        Ok(Self {
+        let mut player = Self {
             child,
             worker: Some(worker),
             requests,
             done,
             stop,
-            links,
-            effects,
+            guard: None,
             finished: Instant::now(),
-        })
+        };
+        player.guard = Some(Guard::new(sink, name, player.child.id())?);
+        Ok(player)
     }
-    fn linked(&self) -> Result<bool> {
-        let links = command(Command::new("pw-link").arg("-l"))
-            .ok_or(Error::Audio("cannot inspect links"))?;
-        Ok(self.links.iter().all(|s| links.contains(s)))
-    }
-    fn check_bypass(&self) -> Result<()> {
-        if !self.effects.active() {
-            return Err(Error::Audio("EasyEffects bypass active or unknown"));
-        }
-        Ok(())
-    }
-    pub fn check(&self, sink: &Sink) -> Result<()> {
-        let start = Instant::now();
-        while !self.linked()? {
-            if start.elapsed() > Duration::from_secs(2) {
-                return Err(Error::Audio(
-                    "cannot confirm stereo route through EasyEffects to default sink",
-                ));
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        self.check_bypass()?;
-        sink.check()?;
-        if wait_rate(&sink.id, &sink.name)? != sink.rate {
-            return Err(Error::Audio(
-                "sink rate changed during setup, restart the test",
-            ));
-        }
-        println!("Silent stereo route verified, no volume changes");
-        Ok(())
+    pub fn route(&self) -> &Guard {
+        self.guard.as_ref().unwrap()
     }
 }
-impl Player for Pipe<'_> {
+impl Player for Pipe {
     fn play(&mut self, t: Trial, keys: &mut dyn Console) -> Result<Option<bool>> {
-        if !self.linked()? {
-            return Err(Error::Audio("EasyEffects output route changed"));
-        }
-        self.check_bypass()?;
-        // Account for elapsed wpctl and route checks inside the gap.
+        self.route().check()?;
         let due = self.finished + Duration::from_millis(t.gap_ms);
         loop {
+            self.route().check()?;
             if let Some(answer) = keys.poll()?
                 && t.replay
             {
                 self.finished = Instant::now();
                 keys.show(Update::Answer(answer))?;
+                self.route().confirm()?;
                 return Ok(Some(answer));
             }
             if Instant::now() >= due {
@@ -475,10 +233,11 @@ impl Player for Pipe<'_> {
         self.requests.try_send(t).map_err(|_| STALLED)?;
         let start = Instant::now();
         let result = loop {
+            self.route().check()?;
             match keys.poll() {
                 Ok(None) => {}
                 response => {
-                    // A pause must also stop the writer before restoring volume.
+                    // A pause must also stop the writer before exiting.
                     self.stop.store(true, Ordering::Release);
                     if let Ok(Some(heard)) = response {
                         keys.show(Update::Answer(heard))?;
@@ -498,6 +257,9 @@ impl Player for Pipe<'_> {
             }
         };
         self.finished = Instant::now();
+        if result.is_ok() {
+            self.route().confirm()?;
+        }
         result
     }
 }
@@ -510,26 +272,6 @@ fn fade(buf: &mut [u8]) {
             *sample = (f32::from_ne_bytes(*sample) * gain).to_ne_bytes();
         }
     }
-}
-
-#[test]
-fn suspended_sink_requires_a_real_stereo_format() {
-    let mut graph = serde_json::json!([
-        {"id":29,"info":{"props":{"node.name":"Dummy-Driver"}}},
-        {"id":31,"info":{"props":{"node.name":"headphones","media.class":"Audio/Sink"},
-            "params":{"Format":[],"EnumFormat":[{"rate":48000,"channels":2}]}}}
-    ]);
-    assert_eq!(
-        sink_format(&graph, 31).unwrap(),
-        ("headphones".into(), None)
-    );
-    assert!(sink_format(&graph, 29).is_err());
-    graph[1]["info"]["params"]["Format"] = serde_json::json!([{"rate":44100,"channels":2}]);
-    assert_eq!(sink_format(&graph, 31).unwrap().1, Some(44100));
-    graph[1]["info"]["params"]["Format"][0]["channels"] = 1.into();
-    assert!(sink_format(&graph, 31).is_err());
-    graph[1]["info"]["params"]["Format"] = serde_json::json!([{"rate":16000,"channels":2}]);
-    assert!(sink_format(&graph, 31).is_err());
 }
 
 #[test]

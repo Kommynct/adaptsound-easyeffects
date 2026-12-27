@@ -16,16 +16,6 @@ impl Console for Mock {
         }
     }
 }
-impl Volume for Mock {
-    fn full(&mut self) -> Result<()> {
-        self.calls += 1;
-        Ok(())
-    }
-    fn restore(&mut self) -> Result<()> {
-        self.paused = true;
-        Ok(())
-    }
-}
 fn listener(t: Task) -> i32 {
     (match t.hz {
         250 => [-55, -50],
@@ -59,11 +49,10 @@ fn session() -> Session {
     .unwrap()
 }
 fn simulate(mut s: Session) -> Session {
-    let (mut player, mut keys, mut volume) = (Mock::default(), Mock::default(), Mock::default());
+    let (mut player, mut keys) = (Mock::default(), Mock::default());
     Test {
         player: &mut player,
         keys: &mut keys,
-        volume: &mut volume,
         random: File::open("/dev/zero").unwrap(),
     }
     .run(&mut s, |s| {
@@ -71,11 +60,11 @@ fn simulate(mut s: Session) -> Session {
         Ok(())
     })
     .unwrap();
-    assert_eq!(player.calls, volume.calls);
+
     if s.version == 6 {
         assert_eq!(player.calls, 113);
     }
-    assert!(volume.paused);
+
     println!(
         "{} presentations including practice and catches",
         player.calls
@@ -105,8 +94,7 @@ fn simulated_report() {
     s.report(&b, &h, false);
 }
 #[test]
-fn pause_restores_volume() {
-    let mut vol = Mock::default();
+fn pause_leaves_checkpoint_and_levels_untouched() {
     let mut s = session();
     let result = Test {
         player: &mut Mock::default(),
@@ -114,12 +102,11 @@ fn pause_restores_volume() {
             paused: true,
             ..Mock::default()
         },
-        volume: &mut vol,
         random: File::open("/dev/zero").unwrap(),
     }
     .run(&mut s, |_| panic!());
     assert!(matches!(result, Err(Error::Pause)));
-    assert!(vol.paused && s.ears[0].is_empty());
+    assert!(s.ears[0].is_empty());
 }
 #[test]
 fn channels_and_envelope() {
@@ -518,17 +505,16 @@ fn unanswered_trials_replay_without_advancing_the_search() {
         }
     }
     let mut player = Repeat::default();
-    let mut volume = Mock::default();
+
     let mut s = session();
     Test {
         player: &mut player,
         keys: &mut Mock::default(),
-        volume: &mut volume,
         random: File::open("/dev/zero").unwrap(),
     }
     .run(&mut s, |_| Ok(()))
     .unwrap();
-    assert_eq!(volume.calls, player.answered * 2);
+    assert!(player.answered > 0);
     assert_eq!(s.value(), simulate(session()).value());
 }
 
@@ -552,7 +538,6 @@ fn clearer_practice_does_not_replace_threshold_search() {
         let result = Test {
             player: &mut p,
             keys: &mut Mock::default(),
-            volume: &mut Mock::default(),
             random: File::open("/dev/zero").unwrap(),
         }
         .run(&mut s, |_| Err(Error::Pause));
@@ -619,7 +604,6 @@ fn undo_reasks_each_answer_and_rewinds_saved_tracks() {
         Test {
             player: &mut script,
             keys: &mut last,
-            volume: &mut Mock::default(),
             random: File::open("/dev/zero").unwrap(),
         }
         .run(&mut s, |s| {
@@ -668,7 +652,6 @@ fn repeated_undo_stops_at_resume_boundary() {
     let result = Test {
         player: &mut Edit(0),
         keys: &mut Mock::default(),
-        volume: &mut Mock::default(),
         random: File::open("/dev/zero").unwrap(),
     }
     .run(&mut s, |_| panic!("cannot change a prior session"));

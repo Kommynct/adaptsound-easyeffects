@@ -194,15 +194,9 @@ pub trait Console {
     }
     fn poll(&mut self) -> Result<Option<bool>>;
 }
-pub trait Volume {
-    fn full(&mut self) -> Result<()>;
-    fn restore(&mut self) -> Result<()>;
-}
-
 pub struct Test<'a> {
     pub player: &'a mut dyn Player,
     pub keys: &'a mut dyn Console,
-    pub volume: &'a mut dyn Volume,
     pub random: File,
 }
 
@@ -217,7 +211,6 @@ impl Test<'_> {
             self.random
                 .read_exact(&mut byte)
                 .map_err(|_| Error::Audio("random gap unavailable"))?;
-            self.volume.full()?;
             let t = Trial {
                 task,
                 db,
@@ -236,17 +229,6 @@ impl Test<'_> {
         s: &mut Session,
         mut save: impl FnMut(&Session) -> Result<()>,
     ) -> Result<()> {
-        let result = self.measure(s, &mut save);
-        if result.is_err() {
-            self.volume.restore()?;
-        }
-        result
-    }
-    fn measure(
-        &mut self,
-        s: &mut Session,
-        save: &mut impl FnMut(&Session) -> Result<()>,
-    ) -> Result<()> {
         // Only this run's answers can be undone. A checkpoint stores completed
         // thresholds, so rebuilding a track needs only its original answers.
         let mut answers =
@@ -263,7 +245,6 @@ impl Test<'_> {
                 .track(s, &plan, done, &mut answers, from)
                 .and_then(|reading| {
                     if done + 1 == plan.len() {
-                        self.volume.restore()?;
                         self.keys.finish()?;
                     }
                     Ok(reading)

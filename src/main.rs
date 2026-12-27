@@ -4,6 +4,7 @@ mod bayes;
 mod dsp;
 mod panel;
 mod preset;
+mod route;
 mod tester;
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use std::{
 };
 use tester::{EAR, Test};
 
-const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--strict-headroom] [--no-limiter] [--debug]
+const HELP: &str = "adaptsound [run|test|generate|load|check] [--resume] [--output=NODE] [--strict-headroom] [--no-limiter] [--debug]
 run (default)   test, write an output preset and load it once
 test            run the Bayesian test and save only
 generate        use the last complete test and write a preset
@@ -30,6 +31,7 @@ check           verify the route with digital silence and unchanged volume
 --resume        continue the saved test from the last completed frequency
 --strict-headroom   apply the impulse L1 bound instead of the sine peak
 --no-limiter    omit the post-EQ limiter
+--output=NODE   physical PipeWire node.name (default system output)
 --debug         show command diagnostics
 Space = heard, N = not heard, no key = repeat at the same level.
 U / Backspace = undo one answer, P / q / Esc / Ctrl-C = save and pause.
@@ -62,7 +64,7 @@ impl Error {
             Self::Missing => (3, "EasyEffects unavailable".into()),
             Self::Schema(v) => (4, format!("schema unknown for {v}, no preset written")),
             Self::Audio(m) => (5, m.into()),
-            Self::Limit => (6, "level limit reached, stopping without a preset".into()),
+            Self::Limit => (6, "threshold unreachable at this playback level. Check fit and comfortable volume, then start a new test".into()),
             Self::Inconsistent => (
                 7,
                 "inconsistent responses, stopping without a preset".into(),
@@ -165,6 +167,7 @@ struct Session {
     repeat: [Option<i32>; 2],
     catches: u32,
     false_alarms: u32,
+    path: Value,
 }
 impl Session {
     fn new(name: String, mode: &str, cap: f64, kind: String, first: &str) -> Result<Self> {
@@ -217,7 +220,7 @@ impl Session {
             }
         }
         json!({"version":self.version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
-            "cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
+            "path":self.path,"cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
             "catches":self.catches,"false-alarms":self.false_alarms})
     }
     fn decode(v: &Value) -> Option<Self> {
@@ -229,6 +232,7 @@ impl Session {
             v["first"].as_str()?,
         )
         .ok()?;
+        s.path = v["path"].clone();
         s.version = v["version"].as_u64()?;
         if !(1..=6).contains(&s.version) {
             return None;
@@ -331,12 +335,16 @@ fn retest_flag(difference: u32) -> bool {
 
 fn run() -> Result<()> {
     let (mut sub, mut resume, mut strict, mut skip) = (None, false, false, false);
+    let mut output = None;
     let mut explicit_bayesian = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(());
+            }
+            _ if arg.starts_with("--output=") && output.is_none() => {
+                output = Some(arg[9..].to_owned())
             }
             "--debug" => DEBUG.store(true, Ordering::Relaxed),
             "--bayesian" => explicit_bayesian = true, // compatibility with older commands
@@ -356,9 +364,8 @@ fn run() -> Result<()> {
         return Err(Error::Input("--bayesian requires run or test"));
     }
     if sub == "check" {
-        let ee = preset::detect(skip)?;
-        let sink = audio::Sink::detect()?;
-        return audio::Pipe::new(&sink, &ee)?.check(&sink);
+        let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
+        return audio::Pipe::new(&sink)?.route().confirm();
     }
     let dir = xdg("XDG_STATE_HOME", ".local/state")?.join("adaptsound");
     let file = dir.join("session.json");
@@ -377,13 +384,13 @@ fn run() -> Result<()> {
     if sub == "load" {
         return preset::load(&ee, &ee.help, &s.name, &path);
     }
-    let mut sink = audio::Sink::detect()?;
+    let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
     if testing && s.next().is_some() {
         println!("Bayesian test • accuracy on headphones unverified");
-        if s.version < 6 {
-            println!(
-                "Keeping saved readings and schedule. Remaining measurements use Bayesian testing."
-            );
+        if resume && s.path.is_null() && !s.ears[0].is_empty() {
+            return Err(Error::Input(
+                "legacy readings have no verified direct path. Start a new test",
+            ));
         }
         // UNVERIFIED on physical hardware. This is a pacing estimate, not a timeout.
         println!("Estimate 2–4 minutes with prompt answers. Pause with p, q, Esc or Ctrl-C.");
@@ -391,7 +398,8 @@ fn run() -> Result<()> {
             "Tap Space for heard or N for not heard. Wait to repeat. U or Backspace undoes the last answer."
         );
         println!(
-            "WARNING • 100% device volume before each tone. Stop other audio and notifications.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
+            "Stop other audio. Use a familiar comfortable volume and leave it fixed.
+Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for discomfort.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
         );
         println!("Only the digital signal is capped. Acoustic level is unknown.");
         if sub == "run" {
@@ -414,14 +422,20 @@ fn run() -> Result<()> {
             .map_err(|_| Error::State)?;
         lock.try_lock().map_err(|_| Error::State)?;
         let save = |s: &Session| atomic(&file, &s.value()).map_err(|_| Error::State);
-        let mut player = audio::Pipe::new(&sink, &ee)?;
-        player.check(&sink)?;
+        let mut player = audio::Pipe::new(&sink)?;
+        let path = player.route().fingerprint();
+        if resume && s.path != path {
+            return Err(Error::Audio(
+                "saved playback conditions differ or are unknown. Start a new test",
+            ));
+        }
+        s.path = path;
         let mut keys = audio::Terminal::open()?;
         save(&s)?;
         Test {
             player: &mut player,
             keys: &mut keys,
-            volume: &mut sink,
+
             random: File::open("/dev/urandom")
                 .map_err(|_| Error::Audio("missing random source"))?,
         }
