@@ -32,6 +32,7 @@ check           verify the route with digital silence and unchanged volume
 --strict-headroom   apply the impulse L1 bound instead of the sine peak
 --no-limiter    omit the post-EQ limiter
 --output=NODE   physical PipeWire node.name (default system output)
+--strength=F    fraction of relative deviation to correct (0–1, default 0.5)
 --debug         show command diagnostics
 Space = heard, N = not heard, no key = repeat at the same level.
 U / Backspace = undo one answer, P / q / Esc / Ctrl-C = save and pause.
@@ -160,6 +161,7 @@ struct Session {
     name: String,
     cut: bool,
     cap: f64,
+    strength: f64,
     kind: String,
     first: usize,
     version: u64,
@@ -196,6 +198,7 @@ impl Session {
         Ok(Self {
             name,
             version: 7,
+            strength: 0.5,
             cut: mode == "boost+cut",
             cap,
             kind,
@@ -225,7 +228,7 @@ impl Session {
             }
         }
         json!({"version":self.version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
-            "path":self.path,"cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
+            "strength":self.strength,"path":self.path,"cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
             "catches":self.catches,"false-alarms":self.false_alarms})
     }
     fn decode(v: &Value) -> Option<Self> {
@@ -237,6 +240,12 @@ impl Session {
             v["first"].as_str()?,
         )
         .ok()?;
+        if let Some(strength) = v.get("strength") {
+            s.strength = strength.as_f64()?;
+            if !(0.0..=1.).contains(&s.strength) {
+                return None;
+            }
+        }
         s.path = v["path"].clone();
         s.version = v["version"].as_u64()?;
         if !(1..=7).contains(&s.version) {
@@ -288,9 +297,10 @@ impl Session {
             println!("Legacy session • version {}", self.version);
         }
         println!(
-            "{} • {} • half-gain • {} • cap {} dB",
+            "{} • {} • {:.0}% correction • {} • cap {} dB",
             self.name,
             self.kind,
+            self.strength * 100.,
             if self.cut { "boost+cut" } else { "boost-only" },
             self.cap
         );
@@ -389,6 +399,7 @@ fn retest_flag(difference: u32) -> bool {
 fn run() -> Result<()> {
     let (mut sub, mut resume, mut strict, mut skip) = (None, false, false, false);
     let mut output = None;
+    let mut strength = None;
     let mut explicit_bayesian = false;
     for arg in env::args().skip(1) {
         match arg.as_str() {
@@ -398,6 +409,15 @@ fn run() -> Result<()> {
             }
             _ if arg.starts_with("--output=") && output.is_none() => {
                 output = Some(arg[9..].to_owned())
+            }
+            _ if arg.starts_with("--strength=") && strength.is_none() => {
+                strength = Some(
+                    arg[11..]
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| (0.0..=1.).contains(v))
+                        .ok_or(Error::Input("strength must be 0 to 1"))?,
+                )
             }
             "--debug" => DEBUG.store(true, Ordering::Relaxed),
             "--bayesian" => explicit_bayesian = true, // compatibility with older commands
@@ -429,6 +449,9 @@ fn run() -> Result<()> {
             .map_err(|_| Error::State)?;
         Session::decode(&v).ok_or(Error::State)?
     };
+    if let Some(value) = strength {
+        s.strength = value;
+    }
     let ee = preset::detect(skip)?;
     let path = ee.dir.join(format!("{}.json", s.name));
     if !testing && s.next().is_some() {
@@ -495,7 +518,7 @@ Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for dis
         .run(&mut s, save)?;
     }
 
-    let bands = dsp::bands(&s);
+    let bands = dsp::fit(&s, sink.rate)?;
     let head = dsp::analyze(&bands, sink.rate, strict)?;
     let mut result = Ok(());
     if sub != "test" {

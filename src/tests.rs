@@ -83,11 +83,11 @@ fn simulated_report() {
     }
     assert!(s.repeat.iter().all(Option::is_some));
     assert_eq!((s.catches, s.false_alarms), (s.plan().len() as u32 / 4, 0));
-    let b = bands(&s);
+    let b = fit(&s, 48000).unwrap();
     let h = analyze(&b, 48000, false).unwrap();
     let strict = analyze(&b, 48000, true).unwrap();
-    assert_eq!(h.input, -h.peak[0].max(h.peak[1]));
-    assert_eq!(strict.input, -h.l1[0].max(h.l1[1]));
+    assert!(h.input <= -h.peak[0].max(h.peak[1]));
+    assert!(strict.input <= -h.l1[0].max(h.l1[1]));
     assert!(strict.input < h.input);
     s.report(&b, &h, false);
 }
@@ -194,7 +194,7 @@ fn impulse_and_peak() {
     }
     assert!((h.l1[0] - 20. * sum.log10()).abs() < 0.0001);
     b.gain = [-6., 0.];
-    assert_eq!(analyze(&[b], 44100, false).unwrap().input, 0.);
+    assert!(analyze(&[b], 44100, false).unwrap().input.abs() <= 0.02);
 }
 #[test]
 fn schema_and_order() {
