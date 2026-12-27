@@ -189,6 +189,7 @@ pub fn measure(
     hz: u32,
     start: i32,
     false_alarm: bool,
+    other: Option<&BTreeMap<u32, i32>>,
     mut trial: impl FnMut(i32) -> Result<bool>,
 ) -> Result<Reading> {
     let mut model = INITIAL.clone();
@@ -217,6 +218,8 @@ pub fn measure(
     } else {
         choose(table, &weights, START, -65, 5, 0)
     };
+    let prior = weights;
+    let mut confirm_at = 0;
     let mut history = [(0, false); MAX_PROBES];
     let (mut miss, mut hit) = (FLOOR - 1, TOP + 1);
     for n in 1..=MAX_PROBES {
@@ -275,7 +278,34 @@ pub fn measure(
             && support[0] >= misses
             && support[1] >= hits;
         let uncertain = n >= 12 && width <= 9. && support[0] >= 2 && support[1] >= hits.min(3);
-        if bracket && (precise || uncertain) {
+        let ready = bracket && (precise || uncertain);
+        // Only extend an otherwise finished track once. Never pool the ears.
+        // Recheck a possible 40 dB crossing from either side. On the first
+        // side spend two extra probes only for a large prediction error.
+        if ready
+            && confirm_at == 0
+            && let Some(peer) = other
+        {
+            let extra = match peer.get(&hz) {
+                Some(db) if (34..=46).contains(&db.abs_diff(center)) => 5,
+                None if hz != 1000 && offset.abs() >= 18. => 2,
+                _ => 0,
+            };
+            confirm_at = (n + extra).min(MAX_PROBES);
+            if extra == 5 && offset.abs() >= 10. && n + extra <= MAX_PROBES {
+                // A strong local discontinuity can be pulled toward adjacent
+                // frequencies. Keep all answers but confirm with a flat prior.
+                let mut total = 0.;
+                for (w, p) in weights.iter_mut().zip(&prior) {
+                    *w /= p;
+                    total += *w;
+                }
+                for w in &mut weights {
+                    *w /= total;
+                }
+            }
+        }
+        if ready && n >= confirm_at {
             let db = if hit - miss == 1 && (center - hit).abs() <= 2 && hit <= hi.floor() as i32 {
                 hit
             } else {
@@ -353,7 +383,7 @@ mod tests {
         let ear = BTreeMap::from([(1000, -75), (2000, -80), (4000, -80)]);
         for actual in (FLOOR + 5..CEILING).step_by(5) {
             let mut probes = Vec::new();
-            let got = measure(&ear, 3000, START, false, |db| {
+            let got = measure(&ear, 3000, START, false, None, |db| {
                 assert!((FLOOR..CEILING).contains(&db));
                 if let Some(&last) = probes.last() {
                     assert!((-10..=5).contains(&(db - last)));
@@ -371,7 +401,7 @@ mod tests {
     #[test]
     fn fine_probes_are_conditional_and_bounded() {
         let mut probes = vec![];
-        let r = measure(&BTreeMap::new(), 1000, START, false, |db| {
+        let r = measure(&BTreeMap::new(), 1000, START, false, None, |db| {
             probes.push(db);
             Ok(db >= -72)
         })
@@ -389,14 +419,16 @@ mod tests {
     #[test]
     fn never_infer_a_threshold_outside_the_search_or_swallow_pause() {
         for heard in [true, false] {
-            let result = measure(&BTreeMap::new(), 1000, START, false, |db| {
+            let result = measure(&BTreeMap::new(), 1000, START, false, None, |db| {
                 assert!((FLOOR..CEILING).contains(&db));
                 Ok(heard)
             });
             assert!(matches!(result, Err(Error::Limit)));
         }
         assert!(matches!(
-            measure(&BTreeMap::new(), 1000, START, false, |_| Err(Error::Pause)),
+            measure(&BTreeMap::new(), 1000, START, false, None, |_| Err(
+                Error::Pause
+            )),
             Err(Error::Pause)
         ));
     }
@@ -406,7 +438,7 @@ mod tests {
 fn prior_false_alarm_raises_model_floor_and_requires_local_hits() {
     assert!(CAUTIOUS[0].0 > RESPONSE[0].0);
     let mut hits = 0;
-    let reading = measure(&BTreeMap::new(), 3000, START, true, |level| {
+    let reading = measure(&BTreeMap::new(), 3000, START, true, None, |level| {
         let heard = level >= -75;
         hits += usize::from(heard);
         Ok(heard)

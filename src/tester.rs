@@ -28,7 +28,7 @@ impl Session {
     fn order(&self, ear: usize) -> [u32; 8] {
         let levels = &self.ears[ear];
         // Preserve the frequency order encoded by older checkpoints.
-        if matches!(self.version, 3 | 5..=7) {
+        if matches!(self.version, 3 | 5..) {
             return crate::bayes::order(levels);
         }
         // Decide only from earlier rounds so the completed prefix stays stable.
@@ -45,6 +45,29 @@ impl Session {
         let [c, d] = pair(2000, 4000, 6000, 8000);
         [1000, 2000, a, 500, b, c, 250, d]
     }
+    // Base this decision only on the two completed tracks. Later catches
+    // and retests must never redraw an extension on resume or undo.
+    fn extend(&self, ear: usize, lo: u32, hi: u32) -> bool {
+        let levels = &self.ears[ear];
+        let (Some(a), Some(b)) = (levels.get(&lo), levels.get(&hi)) else {
+            return false;
+        };
+        let gap = a.abs_diff(*b);
+        if gap >= 20 {
+            return true;
+        }
+        let limits = |hz| {
+            self.bounds.get(&Task {
+                ear,
+                hz,
+                retest: false,
+            })
+        };
+        self.version >= 8
+            && gap >= 18
+            && matches!((limits(lo),limits(hi)), (Some(a), Some(b)) if (a[3]-b[0]).max(b[3]-a[0])>=200)
+    }
+
     pub fn plan(&self) -> Vec<Task> {
         let mut plan = Vec::with_capacity(MAX_TRACKS);
         let ears = [self.first, 1 - self.first];
@@ -70,11 +93,7 @@ impl Session {
         }
         // Measure both ears at the union of triggered interoctaves.
         for (lo, hz, hi) in EXTRA {
-            if self
-                .ears
-                .iter()
-                .any(|m| matches!((m.get(&lo),m.get(&hi)),(Some(a),Some(b)) if a.abs_diff(*b)>=20))
-            {
+            if (0..2).any(|e| self.extend(e, lo, hi)) {
                 for ear in ears {
                     add(ear, hz);
                 }
@@ -333,7 +352,8 @@ impl Test<'_> {
         let catch = s.catch_before(plan, done);
         let mut caught = None;
         let mut count = 0;
-        let db = crate::bayes::measure(ear, t.hz, start, s.false_alarms > 0, |level| {
+        let other = (s.version >= 8 && !t.retest).then_some(&s.ears[1 - t.ear]);
+        let db = crate::bayes::measure(ear, t.hz, start, s.false_alarms > 0, other, |level| {
             count += 1;
             if catch == Some(count) {
                 caught = Some(ask(level, true, false)?);

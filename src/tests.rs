@@ -204,7 +204,7 @@ fn invalid_state() {
     v["results"] = json!([]);
     assert!(Session::decode(&v).is_none());
     let mut v = session().value();
-    v["version"] = json!(8);
+    v["version"] = json!(9);
     assert!(Session::decode(&v).is_none());
 }
 
@@ -608,4 +608,53 @@ fn adaptive_checkpoint_retains_uncertainty_and_rejects_corruption() {
     let mut v = s.value();
     v["results"][0][3] = json!(-39);
     assert!(Session::decode(&v).is_none());
+}
+
+#[test]
+fn borderline_extension_is_bilateral_and_stable_across_resume() {
+    for (version, gap, extra) in [
+        (7, 19, false),
+        (8, 17, false),
+        (8, 18, true),
+        (8, 19, true),
+        (8, 20, true),
+    ] {
+        let mut s = session();
+        s.version = version;
+        for _ in 0..16 {
+            let t = s.next().unwrap();
+            let level = if t.hz == 2000 && t.ear == 1 {
+                -75 + gap
+            } else {
+                -75
+            };
+            s.record(t, level);
+            s.bounds
+                .insert(t, [-30, -10, 10, 30].map(|q| 10 * level + q));
+        }
+        let restored = Session::decode(&s.value()).unwrap();
+        assert_eq!(s.plan(), restored.plan());
+        assert_eq!(
+            restored.plan().iter().filter(|t| t.hz == 1500).count(),
+            if extra { 2 } else { 0 }
+        );
+    }
+}
+
+#[test]
+fn retest_evidence_is_reserved_for_large_or_borderline_differences() {
+    let count = |other| {
+        let peer = BTreeMap::from([(2000, other)]);
+        let mut n = 0;
+        let r = crate::bayes::measure(&BTreeMap::new(), 2000, START, false, Some(&peer), |db| {
+            n += 1;
+            Ok(db >= -85)
+        })
+        .unwrap();
+        assert!(r.db.abs_diff(-85) <= 1);
+        assert!(n <= crate::bayes::MAX_PROBES);
+        n
+    };
+    assert_eq!(count(-85), count(-70));
+    assert!(count(-45) >= count(-85) + 5);
 }

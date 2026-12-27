@@ -201,7 +201,7 @@ impl Session {
         }
         Ok(Self {
             name,
-            version: 7,
+            version: 8,
             strength: 0.5,
             cut: mode == "boost+cut",
             cap,
@@ -252,7 +252,7 @@ impl Session {
         }
         s.path = v["path"].clone();
         s.version = v["version"].as_u64()?;
-        if !(1..=7).contains(&s.version) {
+        if !(1..=8).contains(&s.version) {
             return None;
         }
         for row in v["results"].as_array()? {
