@@ -118,14 +118,68 @@ pub fn order(ear: &BTreeMap<u32, i32>) -> [u32; 8] {
     order.map(|i| HZ[i])
 }
 
-pub const MAX_PROBES: usize = 40;
+// Hypotheses are now detection midpoints. The coarse GP scheduling quadrature
+// above remains unchanged so legacy checkpoint order is reproducible.
+pub const MAX_PROBES: usize = 24;
+const SIZE: usize = (TOP - FLOOR + 1) as usize;
+const TOP: i32 = CEILING - 5;
+type Posterior = [f64; SIZE];
+
+#[derive(Clone, Copy, Debug)]
+pub struct Reading {
+    pub db: i32,
+    // Central 50% and 90% posterior bounds, in tenths of a dB for scoring.
+    pub bounds: [i32; 4],
+}
+
+static RESPONSE: LazyLock<[(f64, f64); 2 * SIZE - 1]> = LazyLock::new(|| {
+    from_fn(|i| {
+        let x = i as f64 - (SIZE - 1) as f64;
+        let p = 0.02 + 0.96 / (1. + (-x / 1.65).exp());
+        (p, entropy(p))
+    })
+});
+
+fn likelihood(db: i32) -> &'static [(f64, f64)] {
+    let end = (db - FLOOR) as usize + SIZE;
+    &RESPONSE[end - SIZE..end]
+}
+
+fn quantile(weights: &Posterior, mut q: f64) -> f64 {
+    for (i, &w) in weights.iter().enumerate() {
+        if q <= w {
+            return (FLOOR as f64 + i as f64 - 0.5 + q / w).clamp(FLOOR as f64, TOP as f64);
+        }
+        q -= w;
+    }
+    TOP as f64
+}
+
+fn choose(weights: &Posterior, low: i32, high: i32, step: i32, origin: i32) -> i32 {
+    let mut best = (f64::NEG_INFINITY, low.clamp(FLOOR, TOP));
+    for db in low.max(FLOOR)..=high.min(TOP) {
+        if (db - origin) % step != 0 && db != FLOOR && db != TOP {
+            continue;
+        }
+        let (mut heard, mut noise) = (0., 0.);
+        for (&w, &(p, h)) in weights.iter().rev().zip(likelihood(db)) {
+            heard += w * p;
+            noise += w * h;
+        }
+        let score = entropy(heard) - noise;
+        if score > best.0 {
+            best = (score, db)
+        }
+    }
+    best.1
+}
 
 pub fn measure(
     ear: &BTreeMap<u32, i32>,
     hz: u32,
     start: i32,
     mut trial: impl FnMut(i32) -> Result<bool>,
-) -> Result<i32> {
+) -> Result<Reading> {
     let mut model = INITIAL.clone();
     for (k, f) in HZ.iter().enumerate() {
         if hz != 1000
@@ -138,76 +192,116 @@ pub fn measure(
         .iter()
         .position(|&f| f == hz)
         .ok_or(crate::Error::Internal)?;
-    let mut weights = model.prior(k);
-    // Ask for a second hit on uneven curves, where a smooth prior can mislead.
-    let uneven = ear
-        .values()
-        .max()
-        .zip(ear.values().min())
-        .is_some_and(|(hi, lo)| hi - lo >= 20);
-    let mut seen = [[0u8; 2]; M];
-    let mut i = if hz == 1000 {
-        ((start - FLOOR) / 5) as usize
+    let mut weights: Posterior = from_fn(|i| {
+        let d = (FLOOR + i as i32) as f64 - model.mean[k];
+        (-0.5 * d * d / model.cov[k][k]).exp()
+    });
+    let sum = weights.iter().sum::<f64>();
+    for w in &mut weights {
+        *w = 0.90 * *w / sum + 0.10 / SIZE as f64;
+    }
+    let mut db = if hz == 1000 {
+        start
     } else {
-        best(&weights, START, -65).1
+        choose(&weights, START, -65, 5, 0)
     };
-    for attempt in 1..=MAX_PROBES {
-        let db = level(i);
-        let heard = trial(db)?;
-        if (db == CEILING - 5 && !heard) || (db == FLOOR && heard) {
+    let mut history = [(0, false); MAX_PROBES];
+    let (mut miss, mut hit) = (FLOOR - 1, TOP + 1);
+    for n in 1..=MAX_PROBES {
+        let yes = trial(db)?;
+        if (db == TOP && !yes) || (db == FLOOR && yes) {
             return Err(crate::Error::Limit);
         }
-        seen[i][usize::from(heard)] += 1;
-        for (w, &(p, _)) in weights.iter_mut().zip(&LIKELIHOOD[i]) {
-            *w *= if heard { p } else { 1. - p };
+        if yes {
+            hit = hit.min(db)
+        } else {
+            miss = miss.max(db)
         }
-        let sum = weights.iter().sum::<f64>();
+        history[n - 1] = (db, yes);
+        let mut sum = 0.;
+        for (w, &(p, _)) in weights.iter_mut().rev().zip(likelihood(db)) {
+            *w *= if yes { p } else { 1. - p };
+            sum += *w;
+        }
         for w in &mut weights {
             *w /= sum;
         }
-        let mode = weights
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0;
-        let mut next = best(&weights, db - 10, db + 5).1;
-        // Require direct support at the candidate and the step below it.
-        // Recheck the anchor more carefully because it shifts both EQ curves.
-        if mode > 0 && seen[mode][1] > seen[mode][0] && seen[mode - 1][0] > seen[mode - 1][1] {
-            let conflict =
-                seen[..mode].iter().any(|v| v[1] > 0) || seen[mode..].iter().any(|v| v[0] > 0);
-            let deviation = (level(mode) as f64 - model.mean[k]).abs();
-            let careful = hz == 1000 || uneven || conflict || deviation > 5.;
-            let confirmations = if conflict && (hz == 1000 || deviation >= 15.) {
-                3
+        let lo = quantile(&weights, 0.05);
+        let hi = quantile(&weights, 0.95);
+        let center = quantile(&weights, 0.5).round() as i32;
+        let width = hi - lo;
+        let bracket = hit <= TOP && miss >= FLOOR;
+        let conflict = miss >= hit;
+        // Require local evidence in both directions. Isolated lapses far
+        // from the estimated transition cannot supply a confirmation.
+        let mut support = [0; 2];
+        for &(level, answer) in &history[..n] {
+            let delta = if answer {
+                level - center
             } else {
-                2
+                center - level
             };
-            if seen[mode][1] < confirmations && careful {
-                next = mode;
-            } else if seen[mode - 1][0] < confirmations {
-                next = mode - 1;
-            } else if weights[mode - 1..=(mode + 1).min(M - 1)]
-                .iter()
-                .sum::<f64>()
-                >= 0.95
-            {
-                return Ok(level(mode));
+            if (-2..=6).contains(&delta) {
+                support[answer as usize] += 1;
             }
         }
-        // If the information score keeps revisiting a disputed level, probe
-        // the missing side of the bracket without discarding earlier evidence.
-        if attempt >= 12 && mode > 0 {
-            if seen[mode][1] <= seen[mode][0] {
-                next = mode;
-            } else if seen[mode - 1][0] <= seen[mode - 1][1] {
-                next = mode - 1;
+        let careful = hz == 1000 || miss - hit >= 5;
+        let enough = if miss - hit >= 5 { 3 } else { 2 };
+        let goal = if careful { 5.5 } else { 7.4 };
+        let precise = (conflict || hit - miss == 1 || n >= 12)
+            && width <= goal
+            && support.iter().all(|&x| x >= enough);
+        let uncertain = n >= 12 && width <= 9. && support.iter().all(|&x| x >= 2);
+        if bracket && (precise || uncertain) {
+            let db = if hit - miss == 1 && (center - hit).abs() <= 2 && hit <= hi.floor() as i32 {
+                hit
+            } else {
+                center
+            };
+            return Ok(Reading {
+                db,
+                bounds: [lo, quantile(&weights, 0.25), quantile(&weights, 0.75), hi]
+                    .map(|x| (x * 10.).round() as i32),
+            });
+        }
+        let step = if !bracket && width > 11. && db > FLOOR + 5 && db < TOP - 5 {
+            5
+        } else if bracket && !conflict && width <= 10. {
+            1
+        } else {
+            2
+        };
+        let (mut low, mut high) = (db - 10, db + 5);
+        // A candidate near the median can be repeatedly disputed. Seek
+        // independent support on the missing side within the slew limits.
+        if bracket && !conflict && step == 1 && hit - miss > 1 && miss + 1 <= high && hit - 1 >= low
+        {
+            low = low.max(miss + 1);
+            high = high.min(hit - 1);
+        } else if bracket && width <= goal + 1. {
+            if support[0] < enough && support[1] >= enough {
+                high = high.min((center - step).max(low + step));
+            }
+            if support[1] < enough && support[0] >= enough {
+                low = low.max((center + step).min(high - step));
             }
         }
-        i = next.clamp(i.saturating_sub(2), i + 1);
+        db = if miss < FLOOR && db <= FLOOR + 2 {
+            FLOOR
+        } else if hit > TOP && db >= TOP - 2 {
+            TOP
+        } else {
+            if !bracket && hit > TOP && db >= TOP - 5 {
+                low = db + 1;
+                high = TOP - 1;
+            }
+            if !bracket && miss < FLOOR && db <= FLOOR + 5 {
+                high = db - 1;
+                low = FLOOR + 1;
+            }
+            choose(&weights, low, high, step, db)
+        };
     }
-    // Do not accept an unconfirmed model prediction.
     Err(crate::Error::Inconsistent)
 }
 
@@ -246,22 +340,28 @@ mod tests {
                 Ok(db >= actual)
             })
             .unwrap();
-            assert_eq!(got, actual);
-            assert!(probes.contains(&actual) && probes.contains(&(actual - 5)));
+            assert!((got.db - actual).abs() <= 2, "{actual} {got:?} {probes:?}");
+            assert!(probes.iter().any(|&x| x >= actual) && probes.iter().any(|&x| x < actual));
+            assert!(got.bounds[0] <= 10 * actual && got.bounds[3] >= 10 * actual);
         }
     }
 
     #[test]
-    fn long_search_retains_the_first_twelve_answers() {
-        let mut probes = Vec::new();
-        let db = measure(&BTreeMap::new(), 1000, START, |db| {
+    fn fine_probes_are_conditional_and_bounded() {
+        let mut probes = vec![];
+        let r = measure(&BTreeMap::new(), 1000, START, |db| {
             probes.push(db);
-            Ok(db >= -40)
+            Ok(db >= -72)
         })
         .unwrap();
-        assert_eq!(db, -40);
-        // The two misses below the candidate still count after probe 12.
-        assert_eq!(&probes[10..], &[-45, -45, -40, -40]);
+        for step in [5, 2, 1] {
+            assert!(
+                probes.windows(2).any(|w| (w[1] - w[0]).abs() == step),
+                "{probes:?}"
+            );
+        }
+        assert!((r.db + 72).abs() <= 1);
+        assert!(r.bounds[3] - r.bounds[0] > 10);
     }
 
     #[test]

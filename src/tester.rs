@@ -17,7 +17,7 @@ const MAX_PRACTICE: usize = ((CEILING - PRACTICE) / 5) as usize;
 const LEGACY_ORDER: [u32; 8] = [1000, 2000, 3000, 4000, 6000, 8000, 500, 250];
 const EXTRA: [(u32, u32, u32); 3] = [(1000, 1500, 2000), (500, 750, 1000), (250, 375, 500)];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Task {
     pub ear: usize,
     pub hz: u32,
@@ -28,7 +28,7 @@ impl Session {
     fn order(&self, ear: usize) -> [u32; 8] {
         let levels = &self.ears[ear];
         // Preserve the frequency order encoded by older checkpoints.
-        if matches!(self.version, 3 | 5 | 6) {
+        if matches!(self.version, 3 | 5..=7) {
             return crate::bayes::order(levels);
         }
         // Decide only from earlier rounds so the completed prefix stays stable.
@@ -202,7 +202,7 @@ pub struct Test<'a> {
 
 impl Test<'_> {
     fn present(&mut self, task: Task, db: i32, silent: bool) -> Result<bool> {
-        if !(FLOOR..CEILING).contains(&db) {
+        if !(FLOOR..=CEILING - 5).contains(&db) {
             return Err(Error::Limit);
         }
         let mut replay = false;
@@ -250,12 +250,13 @@ impl Test<'_> {
                     Ok(reading)
                 });
             match result {
-                Ok((db, catch)) => {
+                Ok((reading, catch)) => {
                     if let Some(heard) = catch {
                         s.catches += 1;
                         s.false_alarms += u32::from(heard);
                     }
-                    s.record(t, db);
+                    s.record(t, reading.db);
+                    s.bounds.insert(t, reading.bounds);
                     save(s)?;
                     completed.push((t, from, catch));
                     from = answers.len();
@@ -265,6 +266,7 @@ impl Test<'_> {
                         && let Some((prev, offset, catch)) = completed.pop()
                     {
                         from = offset;
+                        s.bounds.remove(&prev);
                         if prev.retest {
                             s.repeat[prev.ear] = None;
                         } else {
@@ -294,7 +296,7 @@ impl Test<'_> {
         done: usize,
         answers: &mut Vec<bool>,
         mut cursor: usize,
-    ) -> Result<(i32, Option<bool>)> {
+    ) -> Result<(crate::bayes::Reading, Option<bool>)> {
         let t = plan[done];
         let mut phase = None;
         let mut ask = |db, silent, practice| {
@@ -344,7 +346,7 @@ impl Test<'_> {
 
 // One 500 ms pulse per presentation. No allocation per frame. Native-endian f32.
 pub fn synth(buf: &mut [u8], rate: u32, t: Trial) -> Result<()> {
-    if !(FLOOR..CEILING).contains(&t.db) || t.task.hz * 2 >= rate {
+    if !(FLOOR..=CEILING - 5).contains(&t.db) || t.task.hz * 2 >= rate {
         return Err(Error::Limit);
     }
     buf.fill(0);

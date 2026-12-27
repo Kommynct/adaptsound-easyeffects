@@ -168,6 +168,7 @@ struct Session {
     catches: u32,
     false_alarms: u32,
     path: Value,
+    bounds: BTreeMap<tester::Task, [i32; 4]>,
 }
 impl Session {
     fn new(name: String, mode: &str, cap: f64, kind: String, first: &str) -> Result<Self> {
@@ -194,7 +195,7 @@ impl Session {
         }
         Ok(Self {
             name,
-            version: 6,
+            version: 7,
             cut: mode == "boost+cut",
             cap,
             kind,
@@ -216,7 +217,11 @@ impl Session {
         let mut results = Vec::new();
         for t in self.plan() {
             if let Some(v) = self.level(t) {
-                results.push(json!([t.ear, t.hz, t.retest, v]));
+                let mut row = json!([t.ear, t.hz, t.retest, v]);
+                if self.version >= 7 {
+                    row.as_array_mut().unwrap().push(json!(self.bounds.get(&t)));
+                }
+                results.push(row);
             }
         }
         json!({"version":self.version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
@@ -234,15 +239,30 @@ impl Session {
         .ok()?;
         s.path = v["path"].clone();
         s.version = v["version"].as_u64()?;
-        if !(1..=6).contains(&s.version) {
+        if !(1..=7).contains(&s.version) {
             return None;
         }
         for row in v["results"].as_array()? {
             let t = s.next()?;
             let db = i32::try_from(row[3].as_i64()?).ok()?;
-            if row != &json!([t.ear, t.hz, t.retest, db])
-                || !(tester::FLOOR..tester::CEILING).contains(&db)
-                || db % 5 != 0
+            let mut expected = json!([t.ear, t.hz, t.retest, db]);
+            if s.version >= 7 {
+                if !row[4].is_null() {
+                    let b: [i32; 4] = serde_json::from_value(row[4].clone()).ok()?;
+                    if !b.is_sorted()
+                        || b[0] < tester::FLOOR * 10
+                        || b[3] > -400
+                        || !(b[0]..=b[3]).contains(&(10 * db))
+                    {
+                        return None;
+                    }
+                    s.bounds.insert(t, b);
+                }
+                expected.as_array_mut()?.push(row[4].clone());
+            }
+            if row != &expected
+                || !(tester::FLOOR..=tester::CEILING - 5).contains(&db)
+                || (s.version < 7 && db % 5 != 0)
             {
                 return None;
             }
@@ -262,7 +282,7 @@ impl Session {
         }
     }
     fn report(&self, bands: &[dsp::Band], h: &dsp::Headroom, strict: bool) {
-        if self.version == 6 {
+        if self.version >= 6 {
             println!("Bayesian test");
         } else {
             println!("Legacy session • version {}", self.version);
@@ -284,6 +304,9 @@ impl Session {
             if strict { "L1" } else { "sine peak" }
         );
         println!("Catch responses {}/{}", self.false_alarms, self.catches);
+        if self.false_alarms > 0 {
+            println!("Flag • responses to silence. Consider repeating the test before applying EQ.")
+        }
         if self.kind == "in-ear" {
             println!("interaural attenuation not verified for in-ear")
         }
@@ -293,11 +316,41 @@ impl Session {
         for (&f, &l) in &self.ears[0] {
             let r = self.ears[1][&f];
             let d = l.abs_diff(r);
+            let bounds = |ear| {
+                self.bounds.get(&tester::Task {
+                    ear,
+                    hz: f,
+                    retest: false,
+                })
+            };
+            if self.kind != "in-ear"
+                && d < 40
+                && let (Some(a), Some(b)) = (bounds(0), bounds(1))
+                && (a[3] - b[0]).max(b[3] - a[0]) >= 400
+            {
+                println!("Flag • {f} Hz intervals allow a 40 dB difference. Consider a retest.");
+            }
+
             println!(
                 "{f:5}  {:10} {l:5} {r:5} {d:4}  {}",
                 dsp::class(f),
                 self.warning(d)
             );
+        }
+        if !self.bounds.is_empty() {
+            println!(
+                "Modeled 90% intervals in dBFS, rounded outward. A 1 dB probe does not imply 1 dB accuracy."
+            );
+            for (t, b) in &self.bounds {
+                println!(
+                    "{} {:5} Hz {} [{} … {}]",
+                    EAR[t.ear],
+                    t.hz,
+                    if t.retest { "retest" } else { "" },
+                    b[0].div_euclid(10),
+                    -(-b[3]).div_euclid(10)
+                );
+            }
         }
         let [l, r] = self.repeat.map(Option::unwrap);
         println!(
@@ -387,7 +440,7 @@ fn run() -> Result<()> {
     let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
     if testing && s.next().is_some() {
         println!("Bayesian test • accuracy on headphones unverified");
-        if resume && s.path.is_null() && !s.ears[0].is_empty() {
+        if resume && (s.version < 7 || s.path.is_null()) {
             return Err(Error::Input(
                 "legacy readings have no verified direct path. Start a new test",
             ));

@@ -61,10 +61,6 @@ fn simulate(mut s: Session) -> Session {
     })
     .unwrap();
 
-    if s.version == 6 {
-        assert_eq!(player.calls, 113);
-    }
-
     println!(
         "{} presentations including practice and catches",
         player.calls
@@ -81,10 +77,12 @@ fn new_profiles_default_to_cuts_and_saved_profiles_keep_their_mode() {
 #[test]
 fn simulated_report() {
     let s = simulate(Session::prompt(|_, default| Ok(default.into())).unwrap());
-    assert_eq!(s.ears[0].len(), 9);
-    assert_eq!(s.ears[1][&375], -55);
-    assert_eq!(s.repeat, [Some(-75), Some(-70)]);
-    assert_eq!((s.catches, s.false_alarms), (5, 0));
+    assert!(s.ears[0].len() >= 8);
+    for t in s.plan() {
+        assert!(s.level(t).unwrap().abs_diff(listener(t)) <= 3);
+    }
+    assert!(s.repeat.iter().all(Option::is_some));
+    assert_eq!((s.catches, s.false_alarms), (s.plan().len() as u32 / 4, 0));
     let b = bands(&s);
     let h = analyze(&b, 48000, false).unwrap();
     let strict = analyze(&b, 48000, true).unwrap();
@@ -148,7 +146,10 @@ fn channels_and_envelope() {
 }
 #[test]
 fn gain_anchor_cap_asymmetry_and_unverified_inserts() {
-    let mut s = simulate(session());
+    let mut s = session();
+    while let Some(t) = s.next() {
+        s.record(t, listener(t));
+    }
     let b = bands(&s);
     let get = |v: &[Band], f: f64| v.iter().find(|b| b.hz == f).unwrap().gain;
     assert_eq!(get(&b, 1000.), [0., 2.5]);
@@ -271,24 +272,25 @@ fn invalid_state() {
     v["results"] = json!([]);
     assert!(Session::decode(&v).is_none());
     let mut v = session().value();
-    v["version"] = json!(7);
+    v["version"] = json!(8);
     assert!(Session::decode(&v).is_none());
 }
 
 #[test]
-fn legacy_sessions_keep_the_original_order_and_match_simulated_thresholds() {
+fn legacy_checkpoints_keep_original_order() {
     let mut v = session().value();
-    let new = simulate(session());
-    for version in 1..=5 {
+    for version in 1..=6 {
         v["version"] = json!(version);
         let old = Session::decode(&v).unwrap();
         if version == 1 {
             assert_eq!(old.plan()[1].hz, 2000);
         }
-        let old = simulate(old);
-        assert_eq!(old.ears, new.ears);
-        assert_eq!(old.repeat, new.repeat);
-        assert_eq!(old.catches, new.catches);
+        let mut old = old;
+        while let Some(t) = old.next() {
+            old.record(t, listener(t));
+            old = Session::decode(&old.value()).unwrap();
+        }
+        assert_eq!(old.repeat, [Some(-75), Some(-70)]);
     }
 }
 
@@ -657,4 +659,16 @@ fn repeated_undo_stops_at_resume_boundary() {
     .run(&mut s, |_| panic!("cannot change a prior session"));
     assert!(matches!(result, Err(Error::Pause)));
     assert_eq!(checkpoint, s.value());
+}
+
+#[test]
+fn adaptive_checkpoint_retains_uncertainty_and_rejects_corruption() {
+    let s = simulate(session());
+    assert_eq!(s.bounds.len(), s.plan().len());
+    assert_eq!(Session::decode(&s.value()).unwrap().bounds, s.bounds);
+    let mut v = s.value();
+    v["results"][0][4] = json!([-800, -700, -850, -600]);
+    assert!(Session::decode(&v).is_none());
+    v["results"][0][3] = json!(-39);
+    assert!(Session::decode(&v).is_none());
 }
