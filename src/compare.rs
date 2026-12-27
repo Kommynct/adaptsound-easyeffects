@@ -35,6 +35,18 @@ impl Listener {
                     2 if i == notch && ear == 1 => db += 25.,
                     4 => db = -92. + 42. * local,
                     6 if i == notch => db = [-92., -50.][ear],
+                    // Continuous differences straddling both decision boundaries.
+                    16 => {
+                        let side = usize::from(draw((id, 16)) < 0.5);
+                        db = match FREQ[i] {
+                            500 if ear == side => -84.,
+                            1000 if ear == side => -68. + 8. * draw((id, 17)),
+                            500 | 1000 => -74.,
+                            4000 if ear == side => -94.,
+                            4000 => -58. + 8. * draw((id, 18)),
+                            _ => db,
+                        };
+                    }
                     _ => (),
                 }
                 db.clamp(-95., -50.)
@@ -56,7 +68,12 @@ impl Player for Listener {
         let i = FREQ.iter().position(|&hz| hz == t.task.hz).unwrap();
         let e = t.task.ear;
         let fatigue = (self.count as f64 / 160.).min(1.);
-        let drift = if self.case == 10 { 8. * fatigue } else { 0. };
+        let drift = match self.case {
+            10 => 8. * fatigue,
+            14 => -6. * (self.count as f64 / 135.).min(1.),
+            17 if e == 0 => 8. * fatigue,
+            _ => 0.,
+        };
         let d = t.db as f64 - self.truth[e][i] - drift;
         let (scale, lapse) = match self.case {
             0 => return Ok(Some(!t.silent && d >= 0.)),
@@ -67,6 +84,7 @@ impl Player for Listener {
             11 => return Ok(Some(false)),
             12 => return Ok(Some(true)),
             13 => (4., 0.10),
+            15 if draw((self.id, (self.count - 1) / 4, 15)) < 0.14 => (1.6, 0.50),
             _ => (1.6, 0.01),
         };
         let n = &mut self.visits[e][i];
