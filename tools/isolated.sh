@@ -78,10 +78,31 @@ s=dict(name="Fixture",version=1,mode="boost+cut",cap=6,kind="over-ear",first="le
 s["false-alarms"]=0
 json.dump(s,open(os.environ["XDG_STATE_HOME"]+"/adaptsound/session.json","w"))
 PY
-"$bin" generate --strict-headroom --strength=0.4 > "$HOME/generate.log"
+stage="$XDG_STATE_HOME/adaptsound/Fixture.eq.json"
+"$bin" generate --strength=0.4 > "$HOME/generate.log"
+jq -e '.strict == true' "$stage" >/dev/null
+cp "$stage" "$HOME/default.eq.json"
+"$bin" generate --sine-headroom --strength=0.4 > "$HOME/sine.log"
+jq -e --slurpfile default_eq "$HOME/default.eq.json" \
+    '.strict == false and .input > $default_eq[0].input and .filters == $default_eq[0].filters' "$stage" >/dev/null
 if echo cancel | "$bin" load --eq=2 > "$HOME/cancel.log"; then exit 1; fi
+grep -F 'dB (sine peak)' "$HOME/cancel.log"
+grep -q 'Type apply' "$HOME/cancel.log"
 cmp "$HOME/old" "$db/equalizerrc"
+expect_usage_error() {
+    local message=$1
+    shift
+    if "$bin" "$@" </dev/null >"$HOME/usage.log" 2>&1; then exit 1; else test "$?" -eq 2; fi
+    grep -qF "$message" "$HOME/usage.log"
+}
+expect_usage_error 'only one headroom mode' generate --strict-headroom --sine-headroom
+expect_usage_error 'only one headroom mode' generate --sine-headroom --strict-headroom
+expect_usage_error 'headroom on generate' load --sine-headroom
+expect_usage_error 'headroom on generate' load --strict-headroom
+"$bin" generate --strict-headroom --strength=0.4 > "$HOME/strict.log"
+cmp "$HOME/default.eq.json" "$stage"
 printf '2\napply\n' | "$bin" load > "$HOME/load.log"
+grep -F 'dB (L1)' "$HOME/load.log"
 cmp "$HOME/original" "$db/easyeffectsrc"
 grep 'viewLeftChannel=false' "$db/equalizerrc"
 easyeffects --service-mode > "$HOME/ee.log" 2>&1 & ee=$!

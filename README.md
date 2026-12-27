@@ -8,16 +8,20 @@ This is uncalibrated personal EQ. It measures the listener, transducer, seal, el
 
 ## Quick start
 
-Use PipeWire with WirePlumber, `pw-cat`, `pw-dump`, `stty` and an interactive terminal. The Nix flake supplies the command-line tools. Your desktop supplies the PipeWire session and EasyEffects. The test itself can run with EasyEffects open or closed.
+Use PipeWire with WirePlumber, `pw-cat`, `pw-dump`, `stty` and an interactive terminal. The Nix flake supplies the command-line tools. Your desktop supplies the PipeWire session and EasyEffects.
+
+Run **`adaptsound`** (or `nix run .` from the checkout) to test, generate a correction with strict headroom and choose whether to apply it. The test verifies the route automatically. You can keep EasyEffects open during the test. Quit it completely when prompted before applying, verify the output EQ number, then type `apply` and reopen EasyEffects.
+
+To run the steps separately with Nix, use these commands. The first is an optional silent check. Quit EasyEffects before the last command.
 
 ```sh
 nix run . -- check
 nix run . -- test
-nix run . -- generate --strength=0.5 --strict-headroom
-nix run . -- load --eq=0
+nix run . -- generate
+nix run . -- load
 ```
 
-Or build with `cargo build --release --locked` and use `./target/release/adaptsound --help`. The pinned shell uses Rust 1.99.1. No root privileges, graphical test UI or changes to system audio policy are required. Before the last command, quit EasyEffects and substitute the number of the intended output EQ. Omit `--eq=0` to use the interactive selection.
+Or build with `cargo build --release --locked` and use `./target/release/adaptsound --help`. The pinned shell uses Rust 1.99.1. No root privileges, graphical test UI or changes to system audio policy are required.
 
 | Command | What happens |
 |---|---|
@@ -32,7 +36,8 @@ Or build with `cargo build --release --locked` and use `./target/release/adaptso
 * During measurement **Space** means heard, even faintly, and **N** means unheard. Wait to hear the same question again. No Enter is needed. The first answer ends the question. Wait for the counter to advance before the next answer. Silent trials work the same way.
 * **U** or **Backspace** undoes one answer, including practice, catches and changes of ear or frequency. Undo remains available for two seconds after the last answer. **P**, **q**, Escape or Ctrl-C pauses. Use `test --resume` or `run --resume` to restart the incomplete frequency. Undo history starts fresh on resume.
 * Set `NO_COLOR=1` for plain styling. A small terminal uses one status line. Allow several minutes with prompt answers. Repeats add listening time. The estimate is a pacing aid, with no time deadline. `--debug` enables command diagnostics. `--bayesian` remains accepted for testing.
-* The default correction fraction is 0.5. Set `--strength=0` through `--strength=1` on test, generate or run. The cap defaults to 6 dB and accepts 0–12 dB. `boost+cut` is the default. `boost-only` constrains Bell gains to be nonnegative. Choose `--strict-headroom` on generate or run to use the impulse bound. Load uses the staged settings. `--no-limiter` is accepted for compatibility. AdaptSound never adds or changes a limiter.
+* The default correction fraction is 0.5. Set `--strength=0` through `--strength=1` on test, generate or run. The cap defaults to 6 dB and accepts 0–12 dB. `boost+cut` is the default. `boost-only` constrains Bell gains to be nonnegative. `--no-limiter` is accepted for compatibility. AdaptSound never adds or changes a limiter.
+* Strict headroom is the default for `run`, `test` previews and `generate`. The explicit `--strict-headroom` flag still works. Use `--sine-headroom` for the previous steady-sine setting, which can give louder output but allows transients to clip. This changes EQ input gain only. `load` keeps the staged mode, including for older corrections. Run `adaptsound generate` again to switch a completed test to strict headroom without retesting.
 
 ## Direct playback and recovery
 
@@ -99,8 +104,9 @@ T is measured in peak dBFS. A removes one common offset, including any fixed pea
 * Build a continuous log-frequency Hermite curve through the target gains. Harmonic slopes vanish at extrema and endpoints. Include geometric midpoints across octave gaps as candidate filters, never as measurements. No target is extrapolated beyond 250–8000 Hz.
 * Fit the cascade on 321 log-spaced points plus the measured frequencies. Each octave has equal grid density. Measured points get eight extra units of weight. Interpolate confidence from `clamp((6 / interval_width)², 0.35, 1.5)` with unit weight for legacy readings. The weights, bounds and gain penalty are engineering choices.
 * Compare three bandwidth scales using seven alternating coordinate sweeps on the combined dB residual. Recompute each change using the rounded section response. Refine each shared Q against both channels with peak-error and cap penalties. Limit Q to 0.45–4.5 and remove inactive bands. Check absolute peaks through Nyquist and rescale each side if needed. This deterministic constrained fit has no global optimum guarantee.
-* Analyze the final cascade from DC to Nyquist with 65,537 samples and refined local maxima. Use the larger channel peak, floored at zero, for shared attenuation. Round positive attenuation upward to 0.01 dB and add 0.01 dB margin. The default protects against a modeled full-scale steady sine. Multiple simultaneous tones and transients can exceed it.
-* `--strict-headroom` uses 20 log10 of the impulse L1 norm. For input samples bounded by one, convolution bounds output magnitude by that norm. The residual state bound factors each denominator into two geometric series using its largest pole radius r and bounds the inverse norm by 1/(1−r)². Include downstream numerator norms. Check every 256 samples and add the remaining bound below 1e−10. Reject instability, failure to converge in two million samples or required input below −36 dB.
+* Compute both bounds for the final cascade. Use the larger of the two channels' values for the chosen mode, floored at zero, for shared attenuation. Round positive attenuation upward to 0.01 dB and add 0.01 dB margin.
+* Strict headroom (default) uses 20 log10 of the impulse L1 norm. For input samples bounded by one, convolution bounds output magnitude by that norm. The residual state bound factors each denominator into two geometric series using its largest pole radius r and bounds the inverse norm by 1/(1−r)². Include downstream numerator norms. Check every 256 samples and add the remaining bound below 1e−10. Reject instability, failure to converge in two million samples or required input below −36 dB.
+* `--sine-headroom` uses the peak from DC to Nyquist with 65,537 samples and refined local maxima. It covers a modeled full-scale steady sine. Multiple simultaneous tones and transients can exceed that peak.
 
 These are numerical bounds for the selected linear EQ at the assumed rate. They exclude upstream overload, downstream processing, intersample reconstruction and acoustic exposure. The negotiated sink rate is a proxy for the plugin's processing rate. Resampling, a different EasyEffects output or a later rate change can invalidate the fit. Regenerate for the intended rate.
 

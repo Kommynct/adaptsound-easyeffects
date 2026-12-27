@@ -30,7 +30,8 @@ load            apply the staged correction with EasyEffects closed
 --eq=N          select output equalizer#N for run or load
 check           verify the route with digital silence and unchanged volume
 --resume        continue the saved test from the last completed frequency
---strict-headroom   apply the impulse L1 bound instead of the sine peak
+--strict-headroom   use the impulse L1 bound for transients (default)
+--sine-headroom     use the steady sine peak only (transients may clip)
 --no-limiter    accepted for compatibility. No limiter changes
 --output=NODE   physical PipeWire node.name (default system output)
 --strength=F    fraction of relative deviation to correct (0–1, default 0.5)
@@ -495,7 +496,8 @@ fn retest_flag(difference: u32) -> bool {
 }
 
 fn run() -> Result<()> {
-    let (mut sub, mut resume, mut strict) = (None, false, false);
+    let (mut sub, mut resume) = (None, false);
+    let mut headroom = None;
     let mut output = None;
     let mut eq = None;
     let mut strength = None;
@@ -521,7 +523,13 @@ fn run() -> Result<()> {
             "--debug" => DEBUG.store(true, Ordering::Relaxed),
             "--bayesian" => explicit_bayesian = true, // compatibility with older commands
             "--resume" => resume = true,
-            "--strict-headroom" => strict = true,
+            flag @ ("--strict-headroom" | "--sine-headroom") => {
+                let strict = flag == "--strict-headroom";
+                if headroom.is_some_and(|previous| previous != strict) {
+                    return Err(Error::Input("choose only one headroom mode"));
+                }
+                headroom = Some(strict);
+            }
             "--no-limiter" => (),
             _ if arg.starts_with("--eq=") && eq.is_none() => {
                 eq = Some(
@@ -545,8 +553,8 @@ fn run() -> Result<()> {
     if eq.is_some() && !matches!(sub, "load" | "run") {
         return Err(Error::Input("--eq requires load or run"));
     }
-    if sub == "load" && (strength.is_some() || strict) {
-        return Err(Error::Input("specify strength or strict mode on generate"));
+    if sub == "load" && (strength.is_some() || headroom.is_some()) {
+        return Err(Error::Input("specify strength or headroom on generate"));
     }
     if sub == "check" {
         let sink = route::Sink::detect(output.as_deref())?.negotiated()?;
@@ -586,17 +594,17 @@ fn run() -> Result<()> {
         ));
     }
     let path = dir.join(format!("{}.eq.json", s.name));
-    let saved = if sub == "load" {
+    let (saved, strict) = if sub == "load" {
         let v: Value = serde_json::from_slice(&fs::read(&path).map_err(|_| Error::Stale)?)
             .map_err(|_| Error::Stale)?;
-        strict = v["strict"].as_bool().ok_or(Error::Stale)?;
+        let strict = v["strict"].as_bool().ok_or(Error::Stale)?;
         s.strength = v["session"]["strength"]
             .as_f64()
             .filter(|x| (0.0..=1.).contains(x))
             .ok_or(Error::Stale)?;
-        Some(v)
+        (Some(v), strict)
     } else {
-        None
+        (None, headroom.unwrap_or(true))
     };
     if testing && s.next().is_some() {
         println!("Bayesian test • accuracy on headphones unverified");
