@@ -356,6 +356,8 @@ fn both_ears_get_only_triggered_extensions_and_retest_last() {
             _ => -70,
         };
         s.record(t, level);
+        s.bounds
+            .insert(t, [-30, -10, 10, 30].map(|x| level * 10 + x));
     }
     assert_eq!(s.plan().len(), 24);
     let mut resumed = Session::decode(&s.value()).unwrap();
@@ -601,6 +603,9 @@ fn adaptive_checkpoint_retains_uncertainty_and_rejects_corruption() {
     let mut v = s.value();
     v["results"][0][4] = json!([-800, -700, -850, -600]);
     assert!(Session::decode(&v).is_none());
+    v["results"][0][4] = Value::Null;
+    assert!(Session::decode(&v).is_none());
+    let mut v = s.value();
     v["results"][0][3] = json!(-39);
     assert!(Session::decode(&v).is_none());
 }

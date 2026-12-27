@@ -263,17 +263,16 @@ impl Session {
             }
             let mut expected = json!([t.ear, t.hz, t.retest, db]);
             if s.version >= 7 {
-                if !row[4].is_null() {
-                    let b: [i32; 4] = serde_json::from_value(row[4].clone()).ok()?;
-                    if !b.is_sorted()
-                        || b[0] < tester::FLOOR * 10
-                        || b[3] > -400
-                        || !(b[0]..=b[3]).contains(&(10 * db))
-                    {
-                        return None;
-                    }
-                    s.bounds.insert(t, b);
+                let b: [i32; 4] = serde_json::from_value(row[4].clone()).ok()?;
+                if !b.is_sorted()
+                    || b[0] < tester::FLOOR * 10
+                    || b[3] > (tester::CEILING - 5) * 10
+                    || b[0] == b[3]
+                    || !(b[0]..=b[3]).contains(&(10 * db))
+                {
+                    return None;
                 }
+                s.bounds.insert(t, b);
                 expected.as_array_mut()?.push(row[4].clone());
             }
             if row != &expected || (s.version < 7 && db % 5 != 0) {
@@ -476,7 +475,11 @@ fn run() -> Result<()> {
     } else {
         let v = serde_json::from_slice(&fs::read(&file).map_err(|_| Error::State)?)
             .map_err(|_| Error::State)?;
-        Session::decode(&v).ok_or(Error::State)?
+        let saved = Session::decode(&v).ok_or(Error::State)?;
+        if saved.version >= 7 && !saved.path.is_object() {
+            return Err(Error::State);
+        }
+        saved
     };
     if let Some(value) = strength {
         s.strength = value;
@@ -517,7 +520,7 @@ fn run() -> Result<()> {
         );
         println!(
             "Stop other audio. Use a familiar comfortable volume and leave it fixed.
-Practice • Space confirms clear and comfortable, N goes up 5 dB. Pause for discomfort.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
+Practice • Space confirms clear and comfortable, N goes up 5 dB.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
         );
         println!("Only the digital signal is capped. Acoustic level is unknown.");
         if sub == "run" {
