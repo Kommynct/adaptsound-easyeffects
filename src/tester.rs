@@ -274,17 +274,23 @@ impl Test<'_> {
                         s.catches += 1;
                         s.false_alarms += u32::from(heard);
                     }
+                    if s.version >= 8 {
+                        s.noise += reading.noise;
+                    }
                     s.record(t, reading.db);
                     s.bounds.insert(t, reading.bounds);
                     save(s)?;
-                    completed.push((t, from, catch));
+                    completed.push((t, from, catch, reading.noise));
                     from = answers.len();
                 }
                 Err(Error::Undo) => {
                     if answers.len() == from
-                        && let Some((prev, offset, catch)) = completed.pop()
+                        && let Some((prev, offset, catch, noise)) = completed.pop()
                     {
                         from = offset;
+                        if s.version >= 8 {
+                            s.noise -= noise;
+                        }
                         s.bounds.remove(&prev);
                         if prev.retest {
                             s.repeat[prev.ear] = None;

@@ -212,14 +212,14 @@ struct Sample {
 }
 
 fn grid(s: &Session, points: &[Band], rate: u32) -> Vec<Sample> {
+    let intervals = s.intervals();
     let confidence = |b: Band, e: usize| {
         let task = crate::tester::Task {
             ear: e,
             hz: b.hz as u32,
             retest: false,
         };
-        let width = s
-            .bounds
+        let width = intervals
             .get(&task)
             .map_or(6., |q| (q[3] - q[0]) as f64 / 10.);
         (6. / width.max(1.)).powi(2).clamp(0.35, 1.5)

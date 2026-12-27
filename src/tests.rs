@@ -658,3 +658,58 @@ fn retest_evidence_is_reserved_for_large_or_borderline_differences() {
     assert_eq!(count(-85), count(-70));
     assert!(count(-45) >= count(-85) + 5);
 }
+
+#[test]
+fn retest_changes_adjust_ranges_without_rewriting_readings_or_schedule() {
+    let mut s = simulate(session());
+    let raw = s.bounds.clone();
+    let initial = s.ears.clone();
+    let plan = s.plan();
+    let first = plan[0];
+    let last = plan[plan.len() - 3];
+    let baseline = [0, 1].map(|e| s.ears[e][&1000]);
+    s.noise = -4000;
+    s.repeat = baseline.map(Some);
+    let stable = s.intervals();
+    for shift in [-8, 8] {
+        s.repeat = baseline.map(|db| Some(db + shift));
+        let changed = s.intervals();
+        assert_eq!(s.calibration().drift, f64::from(shift));
+        let (side, fixed) = if shift > 0 { (0, 3) } else { (3, 0) };
+        assert_eq!(stable[&last][fixed], changed[&last][fixed]);
+        assert!(stable[&last][side].abs_diff(changed[&last][side]) > 65);
+        assert!(stable[&first][side].abs_diff(changed[&first][side]) < 5);
+        assert_eq!(s.ears, initial);
+        assert_eq!(s.bounds, raw);
+        assert_eq!(s.plan(), plan);
+    }
+    s.repeat = [Some(baseline[0] + 7), Some(baseline[1] - 7)];
+    assert_eq!(s.calibration().drift, 0.);
+    s.noise = 6000;
+    let noisy = s.intervals();
+    for (t, b) in stable {
+        assert!(noisy[&t][0] < b[0] && noisy[&t][3] > b[3]);
+        assert!(noisy[&t].is_sorted());
+    }
+    let mut v = s.value();
+    v["noise"] = json!(i32::MIN);
+    assert!(Session::decode(&v).is_none());
+    s.version = 7;
+    assert_eq!(s.intervals(), raw);
+    assert!(s.value().get("noise").is_none());
+}
+
+#[test]
+fn calibration_is_conservative_at_playback_limits() {
+    let c = Calibration {
+        widening: 1.7,
+        drift: 10.,
+    };
+    let b = c.adjust([-1190, -1180, -1160, -1150], 1.);
+    assert_eq!(b[0], FLOOR * 10);
+    assert!(b.is_sorted());
+    let c = Calibration { drift: -10., ..c };
+    let b = c.adjust([-450, -440, -420, -410], 1.);
+    assert_eq!(b[3], (CEILING - 5) * 10);
+    assert!(b.is_sorted());
+}

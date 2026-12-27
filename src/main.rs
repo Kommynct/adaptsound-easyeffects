@@ -172,6 +172,7 @@ struct Session {
     ears: [BTreeMap<u32, i32>; 2],
     repeat: [Option<i32>; 2],
     catches: u32,
+    noise: i32,
     false_alarms: u32,
     path: Value,
     bounds: BTreeMap<tester::Task, [i32; 4]>,
@@ -231,9 +232,13 @@ impl Session {
                 results.push(row);
             }
         }
-        json!({"version":self.version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
+        let mut state = json!({"version":self.version,"name":self.name,"mode":if self.cut{"boost+cut"}else{"boost-only"},
             "strength":self.strength,"path":self.path,"cap":self.cap,"kind":self.kind,"first":EAR[self.first],"results":results,
-            "catches":self.catches,"false-alarms":self.false_alarms})
+            "catches":self.catches,"false-alarms":self.false_alarms});
+        if self.version >= 8 {
+            state["noise"] = json!(self.noise);
+        }
+        state
     }
     fn decode(v: &Value) -> Option<Self> {
         let mut s = Self::new(
@@ -279,6 +284,12 @@ impl Session {
                 return None;
             }
             s.record(t, db);
+        }
+        if s.version >= 8 {
+            s.noise = v["noise"].as_i64()?.try_into().ok()?;
+            if s.noise.unsigned_abs() > s.bounds.len() as u32 * bayes::MAX_NOISE as u32 {
+                return None;
+            }
         }
         s.catches = v["catches"].as_u64()?.try_into().ok()?;
         s.false_alarms = v["false-alarms"].as_u64()?.try_into().ok()?;
@@ -329,11 +340,12 @@ impl Session {
         println!(
             "Relative audiogram • pulsed sine • dBFS peak • no masking\n   Hz  class       left right |Δ| dB"
         );
+        let intervals = self.intervals();
         for (&f, &l) in &self.ears[0] {
             let r = self.ears[1][&f];
             let d = l.abs_diff(r);
             let bounds = |ear| {
-                self.bounds.get(&tester::Task {
+                intervals.get(&tester::Task {
                     ear,
                     hz: f,
                     retest: false,
@@ -353,11 +365,26 @@ impl Session {
                 self.warning(d)
             );
         }
-        if !self.bounds.is_empty() {
+        if !intervals.is_empty() {
+            let c = self.calibration();
+            if c.widening >= 0.5 {
+                println!("Flag • inconsistent responses. Consider repeating after a break.");
+            }
+            if c.drift != 0. {
+                println!(
+                    "Flag • both retests shifted (mean {:+.1} dB). Repeat under stable conditions before applying EQ.",
+                    c.drift
+                );
+            }
             println!(
-                "Modeled 90% intervals in dBFS, rounded outward. A 1 dB probe does not imply 1 dB accuracy."
+                "Estimated 90% ranges in dBFS, rounded outward. A 1 dB probe does not imply 1 dB accuracy."
             );
-            for (t, b) in &self.bounds {
+            if self.version >= 8 {
+                println!(
+                    "Ranges allow for inconsistent answers and possible drift since the start. Measured levels are unchanged."
+                );
+            }
+            for (t, b) in &intervals {
                 println!(
                     "{} {:5} Hz {} [{} … {}]",
                     EAR[t.ear],
@@ -395,6 +422,71 @@ impl Session {
                 b.gain[1]
             );
         }
+    }
+}
+
+// A sensitivity analysis for the beginning of the session. Keep the local
+// posterior and measured level intact. Use the same bounds in reports and EQ.
+#[derive(Default)]
+struct Calibration {
+    widening: f64,
+    drift: f64,
+}
+impl Calibration {
+    fn adjust(&self, b: [i32; 4], progress: f64) -> [i32; 4] {
+        let pad = self.widening * f64::from(b[3] - b[0]) * 0.5;
+        let shift = 10. * self.drift * progress;
+        let delta = [
+            -pad - shift.max(0.),
+            -0.35 * pad - 0.75 * shift.max(0.),
+            0.35 * pad - 0.75 * shift.min(0.),
+            pad - shift.min(0.),
+        ];
+        std::array::from_fn(|i| {
+            (b[i] + delta[i].round() as i32).clamp(tester::FLOOR * 10, (tester::CEILING - 5) * 10)
+        })
+    }
+}
+
+impl Session {
+    fn calibration(&self) -> Calibration {
+        let [Some(l), Some(r)] = self.repeat else {
+            return Calibration::default();
+        };
+        if self.version < 8 {
+            return Calibration::default();
+        }
+        // Empirical sensitivity weights, not a clinical estimate of reliability.
+        let a = l - self.ears[0][&1000];
+        let b = r - self.ears[1][&1000];
+        // Subtract the shifts to cancel common drift. Approximate the log
+        // density ratio of broad versus narrow centered Gaussian errors.
+        let mismatch = (0.04 * f64::from(a - b).powi(2) - 0.9).min(4.);
+        let widening = 1.7 / (1. + (2. - self.noise as f64 / 1000. - mismatch).exp());
+        let shift = f64::from(a + b) * 0.5;
+        let drift = if a * b > 0 && shift.abs() >= 3.5 * (1. + widening) {
+            shift
+        } else {
+            0.
+        };
+        Calibration { widening, drift }
+    }
+
+    fn intervals(&self) -> BTreeMap<tester::Task, [i32; 4]> {
+        if self.bounds.is_empty() {
+            return BTreeMap::new();
+        }
+        let c = self.calibration();
+        let plan = self.plan();
+        let tracks = (plan.len() - 2) as f64;
+        plan.into_iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                let b = self.bounds.get(&t)?;
+                let progress = ((i as f64 + 0.5) / tracks).min(1.);
+                Some((t, c.adjust(*b, progress)))
+            })
+            .collect()
     }
 }
 

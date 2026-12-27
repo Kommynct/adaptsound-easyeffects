@@ -128,24 +128,45 @@ type Posterior = [f64; SIZE];
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
     pub db: i32,
+    pub noise: i32,
     // Central 50% and 90% posterior bounds, in tenths of a dB for scoring.
     pub bounds: [i32; 4],
 }
 
 type Responses = [(f64, f64); 2 * SIZE - 1];
-fn responses(floor: f64) -> Responses {
+fn responses(floor: f64, ceiling: f64, scale: f64) -> Responses {
     from_fn(|i| {
         let x = i as f64 - (SIZE - 1) as f64;
-        let p = floor + (0.98 - floor) / (1. + (-x / 1.65).exp());
+        let p = floor + (ceiling - floor) / (1. + (-x / scale).exp());
         (p, entropy(p))
     })
 }
-static RESPONSE: LazyLock<Responses> = LazyLock::new(|| responses(0.02));
-static CAUTIOUS: LazyLock<Responses> = LazyLock::new(|| responses(0.08));
+static RESPONSE: LazyLock<Responses> = LazyLock::new(|| responses(0.02, 0.98, 1.65));
+static CAUTIOUS: LazyLock<Responses> = LazyLock::new(|| responses(0.08, 0.98, 1.65));
+
+static NOISY: LazyLock<Responses> = LazyLock::new(|| responses(0.08, 0.92, 3.3));
 
 fn likelihood(db: i32, table: &Responses) -> &[(f64, f64)] {
     let end = (db - FLOOR) as usize + SIZE;
     &table[end - SIZE..end]
+}
+
+// Compare the same answered probes under two psychometric curves, marginalizing
+// the unknown threshold with the same initial prior. No catches or practice.
+// Bound each track's influence and store thousandths for exact undo.
+pub const MAX_NOISE: i32 = 4000;
+fn noise_score(prior: &Posterior, history: &[(i32, bool)], standard: &Responses) -> i32 {
+    let evidence = |table: &Responses| {
+        let mut joint = *prior;
+        for &(db, heard) in history {
+            for (w, &(p, _)) in joint.iter_mut().rev().zip(likelihood(db, table)) {
+                *w *= if heard { p } else { 1. - p };
+            }
+        }
+        joint.iter().sum::<f64>()
+    };
+    let score = (evidence(&NOISY) / evidence(standard)).ln() * 1000.;
+    (score.round() as i32).clamp(-MAX_NOISE, MAX_NOISE)
 }
 
 fn quantile(weights: &Posterior, mut q: f64) -> f64 {
@@ -313,6 +334,7 @@ pub fn measure(
             };
             return Ok(Reading {
                 db,
+                noise: noise_score(&prior, &history[..n], table),
                 bounds: [lo, quantile(&weights, 0.25), quantile(&weights, 0.75), hi]
                     .map(|x| (x * 10.).round() as i32),
             });
@@ -445,4 +467,13 @@ fn prior_false_alarm_raises_model_floor_and_requires_local_hits() {
     })
     .unwrap();
     assert!(hits >= 3 && reading.db.abs_diff(-75) <= 2);
+}
+
+#[test]
+fn repeated_inversions_favor_the_broader_response_model() {
+    let prior = [1. / SIZE as f64; SIZE];
+    let clean = [(-85, false), (-80, false), (-75, true), (-70, true)];
+    let noisy = [(-85, true), (-80, false), (-75, true), (-70, false)];
+    assert!(noise_score(&prior, &clean, &RESPONSE) < 0);
+    assert!(noise_score(&prior, &noisy, &RESPONSE) > 0);
 }
