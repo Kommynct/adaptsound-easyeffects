@@ -446,6 +446,11 @@ mod tests {
         let main = dir.join("easyeffectsrc");
         fs::write(&eq, EQ).unwrap();
         fs::write(&main, CHAIN).unwrap();
+        let lock = dir.join("equalizerrc.lock");
+        fs::write(&lock, "other writer").unwrap();
+        assert!(commit(&dir, CHAIN, 12, &[B], -5., || Ok(())).is_err());
+        assert_eq!(read(&lock).unwrap(), "other writer");
+        fs::remove_file(lock).unwrap();
         assert!(commit(&dir, CHAIN, 12, &[B], -5., || Err(Error::Pause)).is_err());
         assert!(commit(&dir, CHAIN, 1, &[B], -5., || Ok(())).is_err());
         assert!(

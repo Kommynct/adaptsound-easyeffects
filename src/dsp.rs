@@ -576,6 +576,36 @@ mod tests {
         }
     }
     #[test]
+    fn strict_input_bounds_a_full_scale_transient() {
+        let s = profile([-47, -48, -85, -52, -50, -54, -50, -48]);
+        let b = fit(&s, 48000).unwrap();
+        let h = analyze(&b, 48000, true).unwrap();
+        let mut worst = 0f64;
+        for e in 0..2 {
+            let filters = sections(&b, e, 48000);
+            let mut states = vec![[0.; 2]; filters.len()];
+            let process = |states: &mut [[f64; 2]], input: f64| {
+                filters
+                    .iter()
+                    .zip(states)
+                    .fold(input, |x, (f, state)| f.step(state, x))
+            };
+            // Reversing the impulse signs aligns all contributions at one sample.
+            let signs: Vec<_> = (0..8192)
+                .map(|i| process(&mut states, f64::from(i == 0)).signum())
+                .collect();
+            states.fill([0.; 2]);
+            for &x in signs.iter().rev() {
+                worst = worst.max(process(&mut states, x).abs());
+            }
+        }
+        let peak = 20. * worst.log10();
+        assert!(peak > h.peak[0].max(h.peak[1]) + 1.);
+        assert!(peak + h.input <= 0.);
+        assert!((peak - h.l1[0].max(h.l1[1])).abs() < 0.001);
+    }
+
+    #[test]
     fn bounds_and_determinism() {
         let mut s = profile([-50, -90, -75, -95, -48, -82, -51, -99]);
         s.strength = 0.;
