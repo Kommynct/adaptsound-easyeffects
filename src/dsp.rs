@@ -480,6 +480,7 @@ pub fn response(bands: &[Band], e: usize, f: f64, rate: u32) -> f64 {
     let (s, c) = (TAU * f / rate as f64).sin_cos();
     bands
         .iter()
+        .filter(|b| b.gain[e] != 0.)
         .map(|&b| 10. * Section::bell(b, e, rate).power(c, s).log10())
         .sum()
 }
