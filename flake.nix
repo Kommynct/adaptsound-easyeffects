@@ -11,7 +11,7 @@
         let pkgs = nixpkgs.legacyPackages.${system}; in {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "adaptsound";
-            version = "0.1.1";
+            version = "0.1.2";
             src = pkgs.lib.fileset.toSource {
               root = ./.;
               fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
