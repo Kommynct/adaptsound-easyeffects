@@ -188,10 +188,26 @@ impl Panel {
                     self.compact = format!("{controls}  {hint}");
                 }
             }
-            Update::Listen => {
-                self.tone += 1;
+            Update::Waiting => {
                 if full {
-                    at(10, 0, format_args!("{dim}Tone {:03}", self.tone));
+                    let status = if w >= 37 {
+                        "Waiting for quiet"
+                    } else {
+                        "Audio busy"
+                    };
+                    at(10, 0, format_args!("{accent}{status}"));
+                }
+            }
+            Update::Listen | Update::Replay => {
+                if matches!(event, Update::Listen) {
+                    self.tone += 1;
+                }
+                if full {
+                    at(
+                        10,
+                        0,
+                        format_args!("{dim}Tone {:03}{:pad$}", self.tone, "", pad = w - 28),
+                    );
                 }
             }
             Update::Answer(heard) => {
@@ -208,7 +224,11 @@ impl Panel {
         }
         if !full {
             let available = cols.saturating_sub(1);
-            let line = format!("{:03} {:<9} {}", self.tone, self.reply, self.compact);
+            let line = if matches!(event, Update::Waiting) {
+                "Waiting for quiet   P Pause".to_string()
+            } else {
+                format!("{:03} {:<9} {}", self.tone, self.reply, self.compact)
+            };
             let _ = write!(buf, "\r{line:<available$.available$}");
         }
     }
@@ -256,6 +276,13 @@ mod tests {
                 assert!(!p.buf.contains('\n'));
                 p.buf.clear();
             }
+            let tone = p.tone;
+            p.render(Update::Waiting);
+            assert!(p.buf.contains("Waiting for quiet") || p.buf.contains("Audio busy"));
+            p.buf.clear();
+            p.render(Update::Replay);
+            assert!(p.buf.contains(&format!("Tone {tone:03}")));
+            p.buf.clear();
             p.render(Update::Finish);
             assert!(p.buf.contains("Finishing") && p.buf.contains("Undo"));
             p.buf.clear();
@@ -285,6 +312,8 @@ mod tests {
             for event in [
                 track(true),
                 Update::Listen,
+                Update::Waiting,
+                Update::Replay,
                 Update::Answer(false),
                 track(false),
                 Update::Listen,

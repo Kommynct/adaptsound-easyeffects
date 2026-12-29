@@ -5,12 +5,12 @@ use std::{
     io::BufReader,
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const CHANGED: Error = Error::Audio(
@@ -44,6 +44,15 @@ fn object<'a>(g: &'a [Value], id: &Value) -> Result<&'a Value> {
 fn serial(v: &Value) -> Result<u64> {
     v["info"]["props"]["object.serial"].as_u64().ok_or(CHANGED)
 }
+fn mixer_silenced(props: &Value) -> bool {
+    props["params"].as_array().is_some_and(|params| {
+        params
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|pair| pair[0] == "channelmix.max-volume" && pair[1].as_f64() == Some(0.))
+    })
+}
 fn levels(props: &Value) -> Result<Value> {
     let valid = |v: &Value| v.as_f64().is_some_and(|x| x > 0. && x <= 1.);
     let pair = |v: &Value| {
@@ -52,6 +61,7 @@ fn levels(props: &Value) -> Result<Value> {
     };
     if props["mute"] != false
         || props["softMute"] == true
+        || mixer_silenced(props)
         || !pair(&props["channelVolumes"])
         || (!props["softVolumes"].is_null() && !pair(&props["softVolumes"]))
         || (!props["volume"].is_null() && !valid(&props["volume"]))
@@ -211,11 +221,16 @@ impl Sink {
     }
 }
 
-#[derive(PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 struct Route {
-    signature: Value,
     watched: Vec<u64>,
     source: u64,
+    target: u64,
+    stream_serial: u64,
+    volume: Value,
+    stream_format: Value,
+    sink_format: Value,
+    links: [Value; 2],
 }
 impl Route {
     fn verify(g: &[Value], sink: &Sink, name: &str, pid: u32) -> Result<Self> {
@@ -242,12 +257,14 @@ impl Route {
         }
         let volume = levels(&src["info"]["params"]["Props"][0])?;
         let source = src["id"].as_u64().ok_or(CHANGED)?;
+        let target = dst["id"].as_u64().ok_or(CHANGED)?;
         let mut watched = vec![
             source,
-            dst["id"].as_u64().ok_or(CHANGED)?,
+            target,
+            client["id"].as_u64().ok_or(CHANGED)?,
             dst["info"]["props"]["device.id"].as_u64().ok_or(CHANGED)?,
         ];
-        let mut links = [0; 2];
+        let mut links = [Value::Null, Value::Null];
         for link in g.iter().filter(|v| v["info"]["output-node-id"] == source) {
             let info = &link["info"];
             if info["input-node-id"] != dst["id"] || info["state"] != "active" {
@@ -262,7 +279,7 @@ impl Route {
                 Some("FR") => 1,
                 _ => return Err(CHANGED),
             };
-            if links[e] != 0
+            if !links[e].is_null()
                 || a["audio.channel"] != b["audio.channel"]
                 || a["node.id"] != source
                 || b["node.id"] != dst["id"]
@@ -271,42 +288,113 @@ impl Route {
             {
                 return Err(CHANGED);
             }
-            links[e] = serial(link)?;
+            // A shared input port's Tag and Latency can change every time
+            // another app plays. Pin the actual endpoints and formats.
+            links[e] = json!([
+                serial(link)?,
+                info["format"],
+                serial(out)?,
+                out["info"]["params"]["Format"],
+                serial(input)?,
+                input["info"]["params"]["Format"]
+            ]);
             for v in [link, out, input] {
                 watched.push(v["id"].as_u64().ok_or(CHANGED)?);
             }
         }
-        if links.contains(&0) {
+        if links.contains(&Value::Null) {
             return Err(CHANGED);
         }
         watched.sort_unstable();
-        let signature = json!([
-            sink.identity,
-            sink.rate,
-            volume,
-            serial(src)?,
-            links,
-            src["info"]["params"]["Format"],
-            dst["info"]["params"]["Format"]
-        ]);
         Ok(Self {
-            signature,
             watched,
             source,
+            target,
+            stream_serial: serial(src)?,
+            volume,
+            stream_format: src["info"]["params"]["Format"].clone(),
+            sink_format: dst["info"]["params"]["Format"].clone(),
+            links,
         })
     }
-    fn affected(&self, changes: &[Value]) -> bool {
-        changes.iter().any(|v| {
-            v["id"].as_u64().is_none_or(|id| self.watched.contains(&id))
-                || v["info"]["output-node-id"] == self.source
-                || v["metadata"].as_array().is_some_and(|ms| {
-                    ms.iter().any(|m| {
-                        matches!(
-                            m["key"].as_str(),
-                            Some("default.audio.sink" | "clock.rate" | "clock.force-rate")
-                        )
-                    })
-                })
+
+    // pw-dump -m sends complete changed objects, except for metadata which
+    // is a list of key updates. Verify the event itself, not a later dump:
+    // changing a level and quickly restoring it must still stop the test.
+    fn update(
+        &self,
+        g: &mut Graph,
+        changes: Graph,
+        sink: &Sink,
+        name: &str,
+        pid: u32,
+    ) -> Result<()> {
+        for v in changes {
+            let id = v["id"].as_u64().ok_or(CHANGED)?;
+            let index = g.iter().position(|old| old["id"] == id);
+            if let Some(items) = v["metadata"].as_array() {
+                for m in items {
+                    if matches!(
+                        m["key"].as_str(),
+                        Some("default.audio.sink" | "clock.rate" | "clock.force-rate")
+                    ) && !index.is_some_and(|i| {
+                        g[i]["metadata"]
+                            .as_array()
+                            .is_some_and(|old| old.contains(m))
+                    }) {
+                        return Err(CHANGED);
+                    }
+                }
+                continue;
+            }
+            let watched = self.watched.contains(&id);
+            if !watched && v["info"]["output-node-id"] == self.source {
+                return Err(CHANGED);
+            }
+            if v["info"].is_null() {
+                if watched {
+                    return Err(CHANGED);
+                }
+                if let Some(i) = index {
+                    if matches!(
+                        g[i]["props"]["metadata.name"].as_str(),
+                        Some("default" | "settings")
+                    ) {
+                        return Err(CHANGED);
+                    }
+                    g.swap_remove(i);
+                }
+            } else if let Some(i) = index {
+                g[i] = v;
+                if watched && Self::verify(g, sink, name, pid)? != *self {
+                    return Err(CHANGED);
+                }
+            } else {
+                g.push(v);
+            }
+        }
+        Ok(())
+    }
+
+    fn competing(&self, g: &[Value]) -> bool {
+        g.iter().any(|link| {
+            let info = &link["info"];
+            let peer = &info["output-node-id"];
+            if info["input-node-id"] != self.target
+                || *peer == self.source
+                || info["state"] != "active"
+            {
+                return false;
+            }
+            let Some(n) = g.iter().find(|n| n["id"] == *peer) else {
+                return false;
+            };
+            let p = &n["info"]["params"]["Props"][0];
+            n["info"]["props"]["media.class"] == "Stream/Output/Audio"
+                && n["info"]["state"] == "running"
+                && p["mute"] != true
+                && p["softMute"] != true
+                && !mixer_silenced(p)
         })
     }
 }
@@ -316,6 +404,7 @@ impl Route {
 pub struct Guard {
     monitor: Child,
     invalid: Arc<AtomicBool>,
+    quiet_since: Arc<Mutex<Option<Instant>>>,
     sink: Sink,
     name: String,
     pid: u32,
@@ -329,7 +418,7 @@ impl Drop for Guard {
 }
 impl Guard {
     pub fn new(sink: &Sink, name: String, pid: u32, invalid: Arc<AtomicBool>) -> Result<Self> {
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let route = loop {
             if let Ok(route) = Route::verify(&dump()?, sink, &name, pid) {
                 break route;
@@ -349,6 +438,7 @@ impl Guard {
         let guard = Self {
             monitor,
             invalid,
+            quiet_since: Arc::new(Mutex::new(None)),
             sink: sink.clone(),
             name,
             pid,
@@ -357,16 +447,30 @@ impl Guard {
         let invalid = guard.invalid.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let (sink, name) = (sink.clone(), guard.name.clone());
+        let route = guard.route.clone();
+        let quiet = guard.quiet_since.clone();
         thread::spawn(move || {
             let mut events =
                 serde_json::Deserializer::from_reader(BufReader::new(stdout)).into_iter::<Graph>();
-            if let Some(Ok(initial)) = events.next()
-                && let Ok(route) = Route::verify(&initial, &sink, &name, pid)
-                && tx.send(()).is_ok()
+            if let Some(Ok(mut graph)) = events.next()
+                && Route::verify(&graph, &sink, &name, pid).is_ok_and(|r| r == route)
             {
-                for event in events {
-                    if !matches!(event,Ok(ref g) if !route.affected(g)) {
+                let mut busy = route.competing(&graph);
+                if !busy {
+                    *quiet.lock().unwrap() = Some(Instant::now());
+                }
+                let _ = tx.send(());
+                while let Some(Ok(changes)) = events.next() {
+                    if route
+                        .update(&mut graph, changes, &sink, &name, pid)
+                        .is_err()
+                    {
                         break;
+                    }
+                    let now_busy = route.competing(&graph);
+                    if now_busy != busy {
+                        busy = now_busy;
+                        *quiet.lock().unwrap() = (!busy).then(Instant::now);
                     }
                 }
             }
@@ -387,6 +491,13 @@ impl Guard {
             Ok(())
         }
     }
+    pub fn quiet_since(&self) -> Result<Option<Instant>> {
+        self.check()?;
+        self.quiet_since.lock().map(|q| *q).map_err(|_| CHANGED)
+    }
+    pub fn stream_serial(&self) -> u64 {
+        self.route.stream_serial
+    }
     pub fn confirm(&self) -> Result<()> {
         if Route::verify(&dump()?, &self.sink, &self.name, self.pid)? != self.route {
             return Err(CHANGED);
@@ -394,7 +505,7 @@ impl Guard {
         self.check()
     }
     pub fn fingerprint(&self) -> Value {
-        json!({"sink":self.sink.identity,"rate":self.sink.rate,"stream":self.route.signature[2],"format":self.route.signature[6]})
+        json!({"sink":self.sink.identity,"rate":self.sink.rate,"stream":self.route.volume,"format":self.route.sink_format})
     }
 }
 
@@ -414,9 +525,9 @@ mod tests {
         ];
         for ch in ["FL", "FR"] {
             let id = g.len();
-            g.push(json!({"id":id,"info":{"props":{"node.id":3,"audio.channel":ch,"port.direction":"out"}}}));
-            g.push(json!({"id":id+1,"info":{"props":{"node.id":2,"audio.channel":ch,"port.direction":"in"}}}));
-            g.push(json!({"id":id+2,"info":{"props":{"object.serial":id+40},"state":"active","output-node-id":3,"input-node-id":2,"output-port-id":id,"input-port-id":id+1}}));
+            g.push(json!({"id":id,"info":{"props":{"node.id":3,"object.serial":id+40,"audio.channel":ch,"port.direction":"out"}}}));
+            g.push(json!({"id":id+1,"info":{"props":{"node.id":2,"object.serial":id+41,"audio.channel":ch,"port.direction":"in"}}}));
+            g.push(json!({"id":id+2,"info":{"props":{"object.serial":id+42},"state":"active","output-node-id":3,"input-node-id":2,"output-port-id":id,"input-port-id":id+1}}));
         }
         g.push(json!({"id":19,"type":"PipeWire:Interface:Core","info":{"cookie":12}}));
         g
@@ -427,8 +538,12 @@ mod tests {
         let sink = Sink::read(&g, None).unwrap();
         let verify = |g: &[Value]| Route::verify(g, &sink, "test", 321);
         let route = verify(&g).unwrap();
-        assert!(!route.affected(&[json!({"id":98,"info":{"output-node-id":33}})]));
-        assert!(route.affected(&[json!({"id":98,"info":{"output-node-id":3}})]));
+        let apply = |event| route.update(&mut g.clone(), vec![event], &sink, "test", 321);
+        assert!(apply(json!({"id":98,"info":{"output-node-id":33}})).is_ok());
+        assert!(apply(json!({"id":98,"info":{"output-node-id":3}})).is_err());
+        for id in &route.watched {
+            assert!(apply(json!({"id":id,"info":null})).is_err());
+        }
         for (path, value) in [
             ("/0/metadata/0/value/name", json!("other")),
             ("/1/info/params/Profile/0/name", json!("hfp")),
@@ -441,22 +556,16 @@ mod tests {
             ("/3/info/params/Props/0/channelVolumes/0", json!(0.1)),
             ("/3/info/params/Props/0/softMute", json!(true)),
             ("/6/info/props/audio.channel", json!("FR")),
+            ("/6/info/props/object.serial", json!(999)),
+            ("/4/info/props/application.process.id", json!(999)),
             ("/7/info/input-node-id", json!(99)),
             ("/7/info/state", json!("paused")),
         ] {
             let mut data = Value::Array(g.clone());
             *data.pointer_mut(path).unwrap() = value;
             let changed = data.as_array().unwrap();
-            assert!(
-                route.affected(
-                    changed
-                        .iter()
-                        .zip(&g)
-                        .find(|(a, b)| a != b)
-                        .map(|(a, _)| std::slice::from_ref(a))
-                        .unwrap()
-                )
-            );
+            let (event, _) = changed.iter().zip(&g).find(|(a, b)| a != b).unwrap();
+            assert!(apply(event.clone()).is_err(), "{path}");
             assert!(!verify(changed).is_ok_and(|r| r == route), "{path}");
         }
         assert!(verify(&g[..10]).is_err());
@@ -467,6 +576,68 @@ mod tests {
         assert!(Sink::read(&extra, None).is_err());
     }
     #[test]
+    fn notification_tags_do_not_change_the_verified_path() {
+        let mut g = fixture();
+        let sink = Sink::read(&g, None).unwrap();
+        let route = Route::verify(&g, &sink, "test", 321).unwrap();
+        let update = |g: &mut Graph, events| route.update(g, events, &sink, "test", 321);
+        let mut port = g[6].clone();
+        port["info"]["change-mask"] = json!(["params"]);
+        port["info"]["params"] = json!({
+            "Tag": [{"direction":"Output","info":[1,"media.role","Notification"]}],
+            "Latency": [{"direction":"Output","minQuantum":1}]
+        });
+        let mut stream = json!({"id":98, "info":{"state":"running",
+            "props":{"media.class":"Stream/Output/Audio"},
+            "params":{"Props":[{"mute":false,"softMute":false}]}}});
+        let link =
+            json!({"id":99, "info":{"state":"active","input-node-id":2,"output-node-id":98}});
+        update(&mut g, vec![port.clone(), stream.clone(), link]).unwrap();
+        assert!(route.competing(&g));
+        stream["info"]["params"]["Props"][0]["params"] = json!(["channelmix.max-volume", 0.0]);
+        update(&mut g, vec![stream]).unwrap();
+        assert!(!route.competing(&g));
+        update(
+            &mut g,
+            vec![json!({"id":99,"info":null}), json!({"id":98,"info":null})],
+        )
+        .unwrap();
+        assert_eq!(Route::verify(&g, &sink, "test", 321).unwrap(), route);
+        port["info"]["params"]["Format"] = json!([{"format":"S16"}]);
+        assert!(update(&mut g, vec![port]).is_err());
+    }
+
+    #[test]
+    fn monitor_preserves_transient_faults_and_handles_metadata_deltas() {
+        let mut g = fixture();
+        let sink = Sink::read(&g, None).unwrap();
+        let route = Route::verify(&g, &sink, "test", 321).unwrap();
+        let update = |g: &mut Graph, events| route.update(g, events, &sink, "test", 321);
+        let initial = g[0].clone();
+        update(
+            &mut g,
+            vec![
+                json!({"id":0,"metadata":[{"subject":98,"key":"target.node","value":-1}]}),
+                initial,
+            ],
+        )
+        .unwrap();
+        for event in [
+            json!({"id":0,"info":null}),
+            json!({"id":20,"metadata":[{"key":"clock.force-rate","value":44100}]}),
+            json!({"id":20,"metadata":[{"key":"clock.rate","value":44100}]}),
+            json!({"id":2,"info":{"state":"running"}}),
+            json!({}),
+        ] {
+            assert!(update(&mut g.clone(), vec![event]).is_err());
+        }
+        let original = g[2].clone();
+        let mut raised = original.clone();
+        raised["info"]["params"]["Props"][0]["channelVolumes"][1] = json!(0.26);
+        assert!(update(&mut g, vec![raised, original]).is_err());
+    }
+
+    #[test]
     fn read_only_volume_and_format_checks() {
         let mut g = fixture();
         let old = g.clone();
@@ -476,6 +647,8 @@ mod tests {
         assert_eq!(old, g);
         g[2]["info"]["params"]["Format"] = json!([]);
         assert_eq!(Sink::read(&g, None).unwrap().rate, 0);
+        g[3]["info"]["params"]["Props"][0]["params"] = json!(["channelmix.max-volume", 0.0]);
+        assert!(levels(&g[3]["info"]["params"]["Props"][0]).is_err());
         for v in [0., 1.1] {
             g[2]["info"]["params"]["Props"][0]["channelVolumes"][0] = v.into();
             assert!(Sink::read(&g, None).is_err());

@@ -20,7 +20,7 @@
             nativeBuildInputs = [ pkgs.makeWrapper ];
             postInstall = ''
               wrapProgram "$out/bin/adaptsound" \
-                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.pipewire ]}
+                --suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.pipewire pkgs.wireplumber ]}
             '';
             meta.mainProgram = "adaptsound";
           };

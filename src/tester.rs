@@ -197,6 +197,8 @@ pub enum Update {
         practice: bool,
     },
     Listen,
+    Waiting,
+    Replay,
     Answer(bool),
     Undo {
         remaining: usize,

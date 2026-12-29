@@ -55,6 +55,7 @@ wpctl set-mute @DEFAULT_AUDIO_SINK@ 1
 if "$bin" check; then exit 1; fi
 wpctl get-volume @DEFAULT_AUDIO_SINK@ | grep MUTED
 wpctl set-mute @DEFAULT_AUDIO_SINK@ 0
+python3 tools/notifications.py "$bin"
 cat >"$db/easyeffectsrc" <<'EOF'
 [StreamOutputs]
 plugins=equalizer#0,limiter#0,equalizer#2

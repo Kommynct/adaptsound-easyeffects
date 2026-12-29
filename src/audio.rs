@@ -6,8 +6,10 @@ use crate::{
 };
 
 use std::{
-    fs::File,
-    io::{Read, Write},
+    fs::{self, File},
+    io::{Read, Seek, Write},
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::Path,
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -140,9 +142,9 @@ fn feed(
             Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => send(&silence)?,
             Ok(t) => {
-                if !t.replay {
-                    tester::synth(&mut pcm, rate, t)?;
-                }
+                // A fade edits its block. Rebuild even a replay so an
+                // interrupted pulse cannot leave a dip in the next one.
+                tester::synth(&mut pcm, rate, t)?;
                 for (index, block) in pcm.chunks_mut(frames * 8).enumerate() {
                     if stop.load(Ordering::Acquire) {
                         if index != 0 {
@@ -163,6 +165,7 @@ fn feed(
 // private null sink. External termination can prevent terminal restoration.
 pub struct Pipe {
     child: Child,
+    quiet: Option<Child>,
     worker: Option<thread::JoinHandle<Result<()>>>,
     requests: mpsc::SyncSender<Trial>,
     done: mpsc::Receiver<()>,
@@ -176,6 +179,20 @@ impl Drop for Pipe {
         self.stop.store(true, Ordering::Release);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(helper) = &mut self.quiet {
+            // Removing our stream tells the helper to restore its mutes.
+            let end = Instant::now() + Duration::from_secs(2);
+            while matches!(helper.try_wait(), Ok(None)) && Instant::now() < end {
+                thread::sleep(POLL);
+            }
+            if !matches!(helper.try_wait(), Ok(Some(status)) if status.success()) {
+                let _ = helper.kill();
+                let _ = helper.wait();
+                eprintln!(
+                    "Could not verify playback restoration. Check other apps for muted audio."
+                );
+            }
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -200,6 +217,7 @@ impl Pipe {
         let worker = thread::spawn(move || feed(stdin, rate, rx, tx, cancel, fault));
         let mut player = Self {
             child,
+            quiet: None,
             worker: Some(worker),
             requests,
             done,
@@ -208,66 +226,114 @@ impl Pipe {
             finished: Instant::now(),
         };
         player.guard = Some(Guard::new(sink, name, player.child.id(), invalid)?);
+        player.finished = Instant::now();
         Ok(player)
     }
+
+    pub fn quiet_others(&mut self, dir: &Path, sink: &Sink) -> std::io::Result<()> {
+        // wpexec requires a regular file. Pass an unlinked private file
+        // via stdin so there is no script to install or leave behind.
+        let path = dir.join(format!(".quiet-{}.lua", std::process::id()));
+        let mut script = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        fs::remove_file(path)?;
+        script.write_all(include_bytes!("quiet.lua"))?;
+        script.rewind()?;
+        let cfg = serde_json::json!({
+            "server": sink.identity["server"].to_string(),
+            "serial": self.route().stream_serial().to_string()
+        });
+        let mut cmd = Command::new("wpexec");
+        cmd.arg("/dev/stdin")
+            .arg(cfg.to_string())
+            .stdin(script)
+            .stdout(Stdio::null())
+            .process_group(0); // survive a terminal hangup long enough to restore playback
+        if !crate::DEBUG.load(Ordering::Relaxed) {
+            cmd.stderr(Stdio::null());
+        }
+        self.quiet = Some(cmd.spawn()?);
+        Ok(())
+    }
+
     pub fn route(&self) -> &Guard {
         self.guard.as_ref().unwrap()
     }
 }
 impl Player for Pipe {
     fn play(&mut self, t: Trial, keys: &mut dyn Console) -> Result<Option<bool>> {
-        self.route().check()?;
         let due = self.finished + Duration::from_millis(t.gap_ms);
-        loop {
-            self.route().check()?;
+        let mut waiting = false;
+        let quiet = loop {
+            let since = self.route().quiet_since()?;
+            if !waiting && since.is_none_or(|q| q > self.finished) {
+                waiting = true;
+                keys.show(Update::Waiting)?;
+            }
+            // Keep pause and undo responsive, but discard answers during
+            // interference and the settling gap before the next pulse.
             if let Some(answer) = keys.poll()?
                 && t.replay
+                && !waiting
             {
-                self.finished = Instant::now();
-                keys.show(Update::Answer(answer))?;
                 self.route().confirm()?;
-                return Ok(Some(answer));
+                if self.route().quiet_since()? == since {
+                    self.finished = Instant::now();
+                    keys.show(Update::Answer(answer))?;
+                    return Ok(Some(answer));
+                }
+                continue;
             }
-            if Instant::now() >= due {
-                break;
+            if let Some(q) = since
+                && Instant::now() >= due
+                && (!waiting || q.elapsed() >= Duration::from_millis(300))
+            {
+                break q;
             }
             thread::sleep(POLL);
-        }
+        };
         if !t.replay {
             keys.show(Update::Listen)?;
+        } else if waiting {
+            keys.show(Update::Replay)?;
         }
         self.stop.store(false, Ordering::Release);
         self.requests.try_send(t).map_err(|_| STALLED)?;
         let start = Instant::now();
         let result = loop {
-            self.route().check()?;
-            match keys.poll() {
-                Ok(None) => {}
-                response => {
-                    // A pause must also stop the writer before exiting.
-                    self.stop.store(true, Ordering::Release);
-                    if let Ok(Some(heard)) = response {
-                        keys.show(Update::Answer(heard))?;
-                    }
-                    self.done
-                        .recv_timeout(Duration::from_secs(1))
-                        .map_err(|_| STALLED)?;
-                    break response;
-                }
+            let interrupted = self.route().quiet_since()? != Some(quiet);
+            let response = keys.poll();
+            if interrupted || !matches!(response, Ok(None)) {
+                self.stop.store(true, Ordering::Release);
+                self.done
+                    .recv_timeout(Duration::from_secs(1))
+                    .map_err(|_| STALLED)?;
+                break response?;
             }
             match self.done.try_recv() {
-                Ok(()) => break Ok(None),
+                Ok(()) => break None,
                 Err(TryRecvError::Empty) if start.elapsed() < Duration::from_secs(2) => {
                     thread::sleep(POLL)
                 }
                 _ => return Err(STALLED),
             }
         };
-        self.finished = Instant::now();
-        if result.is_ok() {
-            self.route().confirm()?;
+        let finished = Instant::now();
+        self.route().confirm()?;
+        if self.route().quiet_since()? != Some(quiet) {
+            // Keep the last clean timestamp. This also closes the late
+            // answer window until a full, identical replay starts.
+            return Ok(None);
         }
-        result
+        self.finished = finished;
+        if let Some(heard) = result {
+            keys.show(Update::Answer(heard))?;
+        }
+        Ok(result)
     }
 }
 fn fade(buf: &mut [u8]) {

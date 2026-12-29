@@ -619,7 +619,8 @@ fn run() -> Result<()> {
             "Tap Space for heard or N for not heard. Wait to repeat. U or Backspace undoes the last answer."
         );
         println!(
-            "Stop other audio. Use a familiar comfortable volume and leave it fixed.
+            "The test temporarily mutes other apps, including notifications and calls. Pause media first.
+Use a familiar comfortable volume and leave it fixed.
 Practice • Space confirms clear and comfortable, N goes up 5 dB.\nUse a quiet room, check headphone fit and lower any hardware amp. Stop for discomfort."
         );
         println!("Only the digital signal is capped. Acoustic level is unknown.");
@@ -643,6 +644,11 @@ Practice • Space confirms clear and comfortable, N goes up 5 dB.\nUse a quiet 
             ));
         }
         s.path = path;
+        if let Err(err) = player.quiet_others(&dir, &sink) {
+            eprintln!(
+                "Automatic muting unavailable ({err}). The test will wait for other playback to stop."
+            );
+        }
         let mut keys = audio::Terminal::open()?;
         save(&s)?;
         Test {
