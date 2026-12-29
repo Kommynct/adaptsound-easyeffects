@@ -27,6 +27,25 @@ fn schema(version: &str) -> Result<()> {
     }
 }
 
+// A desktop launcher can wrap the Nix package a second time. Read the
+// actual package's embedded LV2_PATH without evaluating launcher code or
+// guessing among other installed plugin revisions.
+fn nix_launcher_target(bytes: &[u8]) -> Option<&Path> {
+    let mut lines = std::str::from_utf8(bytes).ok()?.lines();
+    lines.next()?.strip_prefix("#!")?;
+    let command = lines.next()?.strip_prefix("exec ")?;
+    if lines.any(|line| !line.trim().is_empty()) {
+        return None;
+    }
+    let mut paths = command.split_ascii_whitespace().filter(|arg| {
+        arg.strip_prefix("/nix/store/")
+            .and_then(|rest| rest.strip_suffix("-easyeffects-8.3.3/bin/easyeffects"))
+            .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_alphanumeric()))
+    });
+    let path = paths.next()?;
+    paths.next().is_none().then_some(Path::new(path))
+}
+
 // Check LV2 plugin revisions against the verified 1.2.37 and 1.2.38 TTL metadata.
 // Nix wraps the binary with a private LV2_PATH.
 fn plugins(flatpak: bool) -> Result<()> {
@@ -43,7 +62,9 @@ fn plugins(flatpak: bool) -> Result<()> {
                 .find(|p| p.is_file())
         }) && let Ok(bytes) = fs::read(path)
         {
-            for field in bytes.split(|&x| x == 0 || x == b':') {
+            let package = nix_launcher_target(&bytes).and_then(|path| fs::read(path).ok());
+            let wrapper = package.as_deref().unwrap_or(&bytes);
+            for field in wrapper.split(|&x| x == 0 || x == b':') {
                 if field.starts_with(b"/nix/store/") && field.ends_with(b"/lib/lv2") {
                     dirs.push(PathBuf::from(String::from_utf8_lossy(field).as_ref()));
                 }
@@ -95,6 +116,22 @@ fn detect() -> Result<Install> {
     }
     .join("easyeffects/db");
     Ok(Install { flatpak, dir })
+}
+
+#[test]
+fn inspect_only_an_unambiguous_nix_launcher() {
+    let path = "/nix/store/0123456789abcdef0123456789abcdef-easyeffects-8.3.3/bin/easyeffects";
+    let target = |command: &str| {
+        nix_launcher_target(format!("#!/bin/sh\nexec {command}\n").as_bytes()).map(Path::to_owned)
+    };
+    assert_eq!(
+        target(&format!("launcher app {path} ordinary \"$@\"")),
+        Some(PathBuf::from(path))
+    );
+    assert_eq!(target(&format!("{path} {path}")), None);
+    assert_eq!(target(&path.replace("8.3.3", "8.3.4")), None);
+    assert_eq!(target(&path.replace("/nix/store", "/tmp")), None);
+    assert_eq!(target(&format!("something\nexec {path}")), None);
 }
 
 #[test]
